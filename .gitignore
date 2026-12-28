@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.sqlite*
+*.db
+uploads/
+*.pdf
+backend/data/
+backend/trabajando_*
+.freebuff/
+*.log
+*.pem
+*.key
