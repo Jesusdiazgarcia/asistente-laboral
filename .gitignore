@@ -5,6 +5,7 @@ dist/
 !.env.example
 *.sqlite*
 *.db
+backups/
 uploads/
 *.pdf
 backend/data/
