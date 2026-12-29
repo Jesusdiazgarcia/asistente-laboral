@@ -17,6 +17,7 @@ const PLATFORM_DESC: Record<string, string> = {
 function statusChip(bot: BotInfo) {
   if (bot.running) return { label: bot.stopRequested ? 'Deteniendo…' : 'Ejecutándose', cls: 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/60 dark:bg-emerald-950/40 dark:text-emerald-300', pulse: !bot.stopRequested };
   if (bot.config.paused) return { label: 'Programación en pausa', cls: 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300', pulse: false };
+  if (bot.status.status === 'stopped') return { label: 'Detenido', cls: 'border-border text-muted', pulse: false };
   if (bot.status.status === 'error') return { label: 'Último intento con error', cls: 'border-red-200 bg-red-50 text-red-700 dark:border-red-800/60 dark:bg-red-950/40 dark:text-red-300', pulse: false };
   if (bot.config.enabled && bot.config.next_run_at) return { label: 'Programado', cls: 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300', pulse: false };
   return { label: 'Inactivo', cls: 'border-border bg-surface2 text-muted', pulse: false };

@@ -11,10 +11,12 @@ interface JobCardProps {
   onDiscard?: (job: Job) => void;
   onRestore?: (job: Job) => void;
   busy?: boolean;
+  onCompare?: (job: Job) => void;
+  selected?: boolean;
 }
 
 /** Tarjeta de oferta con compatibilidad, requisitos, tecnologías y acciones rápidas. */
-export function JobCard({ job, onOpen, onToggleFavorite, onDiscard, onRestore, busy = false }: JobCardProps) {
+export function JobCard({ job, onOpen, onToggleFavorite, onDiscard, onRestore, onCompare, selected, busy = false }: JobCardProps) {
   const comp = job.compatibility;
   const score = comp?.score ?? job.compatibility_score ?? null;
   const color = comp?.color ?? colorFromScore(score);
@@ -104,11 +106,21 @@ export function JobCard({ job, onOpen, onToggleFavorite, onDiscard, onRestore, b
         </div>
       )}
 
+      {comp?.review?.warnings.length ? (
+        <p className="rounded-lg border border-amber-400/50 px-3 py-2 text-xs font-semibold text-amber-800 dark:text-amber-300">
+          Revisar anuncio · {comp.review.warnings[0]}
+        </p>
+      ) : null}
+      {comp?.review?.checks.length ? (
+        <button type="button" onClick={() => onOpen(job.id)} className="text-left text-xs font-medium text-amber-800 dark:text-amber-300">
+          {comp.review.conflict ? 'Experiencia mínima superior a la declarada' : 'Requisitos por confirmar'} ({comp.review.checks.length}) →
+        </button>
+      ) : null}
       {comp && (
         <div>
           <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
             <span className={cx('font-semibold', styles.text)}>{comp.emoji} {comp.classification}</span>
-            <span className="text-muted">{comp.method === 'ai' ? 'Refinado con IA' : 'Análisis local'}</span>
+            <span className="text-muted">{(job.summary || '').trim().length < 100 ? 'Preliminar · ficha breve' : comp.method === 'ai' ? 'Refinado con IA' : 'Análisis local'}</span>
           </div>
           <div className="h-1.5 w-full overflow-hidden rounded-full bg-border/70">
             <div className={cx('h-full rounded-full transition-all', styles.bar)} style={{ width: `${Math.max(0, Math.min(100, comp.score))}%` }} />
@@ -145,6 +157,8 @@ export function JobCard({ job, onOpen, onToggleFavorite, onDiscard, onRestore, b
         <button type="button" onClick={() => onOpen(job.id)} className="btn-primary px-2.5 py-1.5 text-xs">
           <Icon name="sparkles" className="h-3.5 w-3.5" />Preparar postulación
         </button>
+        {onCompare && <button type="button" className="btn-secondary px-2.5 py-1.5 text-xs" aria-pressed={!!selected}
+          onClick={() => onCompare(job)}>{selected ? 'Quitar de comparación' : 'Comparar'}</button>}
         <span className="flex-1" />
         {isDiscarded && onRestore && (
           <button type="button" onClick={() => onRestore(job)} className="btn-secondary px-2.5 py-1.5 text-xs" title="Recuperar oferta descartada">

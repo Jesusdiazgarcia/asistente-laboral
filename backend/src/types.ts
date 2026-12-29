@@ -217,6 +217,7 @@ export interface CompatibilityBreakdown {
 }
 
 export interface CompatibilityDetails {
+  review?: { warnings: string[]; checks: string[]; conflict: boolean };
   score: number;
   classification: string;
   color: CompatibilityColor;

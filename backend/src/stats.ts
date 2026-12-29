@@ -1,3 +1,4 @@
+import { relatedRoles } from './opportunities';
 import { getDb } from './db';
 import { detectTechnologies } from './bot/jobStorage';
 import { jobTechnologies } from './bot/jobParser';
@@ -60,7 +61,7 @@ export async function getDashboardStats(range: StatsRange) {
   const last24h = new Date(now.getTime() - 86400000);
 
   const rows: any[] = await db.all(
-    `SELECT id, title, company, platform, location, status, created_at, applied_at, status_changed_at,
+    `SELECT id, title, company, platform, location, status, created_at, published_at, applied_at, status_changed_at,
             interview_at, modality, compatibility_score, compatibility_class, compatibility_details,
             salary_min, salary_max, salary_text, technologies, summary, is_duplicate, availability_status,
             is_favorite
@@ -75,12 +76,11 @@ export async function getDashboardStats(range: StatsRange) {
   const appliedStatuses = new Set(['Postulado', 'EnProceso', 'Entrevista', 'OfertaRecibida', 'Rechazada', 'Finalizada']);
   const activeProcessStatuses = new Set(['Postulado', 'EnProceso', 'Entrevista', 'OfertaRecibida']);
   const isDuplicate = (row: any) => Number(row.is_duplicate || 0) === 1;
-  const primary = rows.filter((r) => !isDuplicate(r) || true); // las duplicadas se excluyen donde corresponde
-
   // --- KPIs ---
   const scoped = rows.filter(inRange);
   const scopePrimary = scoped.filter((r) => !isDuplicate(r));
-  const scores = scopePrimary.map((r) => Number(r.compatibility_score)).filter((n) => Number.isFinite(n));
+  const active = scopePrimary.filter(r => r.status !== 'Descartado' && r.availability_status !== 'Vencida');
+  const scores = scopePrimary.filter(r => r.compatibility_score != null).map((r) => Number(r.compatibility_score)).filter((n) => Number.isFinite(n));
   const appliedInRange = rows.filter((r) => {
     const ms = toMs(r.applied_at) ?? (appliedStatuses.has(r.status) ? toMs(r.status_changed_at) : null);
     if (ms === null) return false;
@@ -89,12 +89,12 @@ export async function getDashboardStats(range: StatsRange) {
 
   const kpis = {
     totalFound: scoped.length,
-    totalActive: scopePrimary.length,
+    totalActive: active.length,
     today: rows.filter((r) => (toMs(r.created_at) ?? 0) >= todayStart.getTime()).length,
     last24h: rows.filter((r) => (toMs(r.created_at) ?? 0) >= last24h.getTime()).length,
-    highCompatibility: scopePrimary.filter((r) => Number(r.compatibility_score) >= 75).length,
-    excellentCompatibility: scopePrimary.filter((r) => Number(r.compatibility_score) >= 90).length,
-    pending: scopePrimary.filter((r) => r.status === 'Pendiente').length,
+    highCompatibility: active.filter((r) => Number(r.compatibility_score) >= 75).length,
+    excellentCompatibility: active.filter((r) => Number(r.compatibility_score) >= 90).length,
+    pending: active.filter((r) => r.status === 'Pendiente').length,
     discarded: scoped.filter((r) => r.status === 'Descartado').length,
     applied: appliedInRange.length,
     interviews: scoped.filter((r) => r.status === 'Entrevista' || (r.interview_at && r.status !== 'Descartado')).length,
@@ -179,7 +179,7 @@ export async function getDashboardStats(range: StatsRange) {
     for (const tech of new Set(techs)) techMap.set(tech, (techMap.get(tech) || 0) + 1);
 
     const score = Number(row.compatibility_score);
-    if (!Number.isFinite(score)) compatBuckets['Sin evaluar']++;
+    if (row.compatibility_score == null || !Number.isFinite(score)) compatBuckets['Sin evaluar']++;
     else if (score >= 90) compatBuckets['Excelente (90-100)']++;
     else if (score >= 75) compatBuckets['Alta (75-89)']++;
     else if (score >= 60) compatBuckets['Media (60-74)']++;
@@ -234,10 +234,50 @@ export async function getDashboardStats(range: StatsRange) {
   };
 
   // --- Postulaciones por estado ---
+  const employers = new Map<string, number>();
+  const portals = new Map<string, { platform: string; total: number; applied: number; interviews: number }>();
+  const payByRole = new Map<string, number[]>();
+  const periods = new Map<string, number>();
+  const publicationDays = new Set<string>();
+  const formatter = new Intl.DateTimeFormat('es-CL', { timeZone: 'America/Santiago', hour: '2-digit', hourCycle: 'h23' });
+  for (const row of scopePrimary) {
+    const company = String(row.company || '').trim();
+    if (company && !/confidencial|oculta|empresa en get on board|sin especificar|no informad|reservad|desconocid/i.test(company))
+      employers.set(company, (employers.get(company) || 0) + 1);
+    const p = portals.get(row.platform) || { platform: row.platform, total: 0, applied: 0, interviews: 0 };
+    p.total++;
+    if (row.applied_at || appliedStatuses.has(row.status)) p.applied++;
+    if (row.interview_at || row.status === 'Entrevista') p.interviews++;
+    portals.set(row.platform, p);
+
+    const role = relatedRoles(row.title)[0]?.[0];
+    const lo = row.salary_min ?? row.salary_max;
+    const hi = row.salary_max ?? lo;
+    if (role && lo > 0 && hi >= lo && !/por hora|diari[oa]|semanal|usd|uf\b/i.test(row.salary_text || '')) {
+      const list = payByRole.get(role) || [];
+      list.push((lo + hi) / 2);
+      payByRole.set(role, list);
+    }
+    const published = toMs(row.published_at);
+    if (published && published <= now.getTime()) {
+      const hour = Number(formatter.format(new Date(published)));
+      // Los portales con fecha sin hora suelen indicar medianoche o mediodía.
+      if (new Date(published).getUTCMinutes() === 0 && new Date(published).getUTCSeconds() === 0) continue;
+      const startHour = Math.floor(hour / 3) * 3;
+      const label = String(startHour).padStart(2, '0') + ':00–' + String(startHour + 3).padStart(2,'0') + ':00';
+      periods.set(label, (periods.get(label) || 0) + 1);
+      publicationDays.add(dayKey(published));
+    }
+  }
+  const salaryReferences = [...payByRole.entries()].filter(([,v]) => v.length >= 5).map(([role, values]) => {
+    values.sort((a,b) => a-b);
+    const mid = Math.floor(values.length / 2);
+    return { role, count: values.length, median: Math.round((values[mid] + values[Math.floor((values.length-1)/2)]) / 2) };
+  }).sort((a,b) => b.count - a.count);
   const statusMap = new Map<string, number>();
   for (const row of scoped) statusMap.set(row.status || 'Pendiente', (statusMap.get(row.status || 'Pendiente') || 0) + 1);
 
-  void primary;
+
   return {
     range,
     generatedAt: new Date().toISOString(),
@@ -246,6 +286,10 @@ export async function getDashboardStats(range: StatsRange) {
       offersPerDay,
       applicationsPerWeek,
       byPlatform: countMapToArray(platformMap),
+      employers: countMapToArray(employers, 8),
+      portalResults: [...portals.values()].sort((a,b) => b.interviews - a.interviews || b.applied - a.applied),
+      salaryReferences,
+      peak: publicationDays.size >= 3 && [...periods.values()].reduce((a,b) => a+b, 0) >= 15 ? countMapToArray(periods)[0] : null,
       byModality: countMapToArray(modalityMap),
       byCompatibilityLevel,
       byLocation: countMapToArray(locationMap, 12),

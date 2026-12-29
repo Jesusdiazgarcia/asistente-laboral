@@ -108,8 +108,8 @@ export async function restoreJob(id: number): Promise<void> {
   await http.post(`/jobs/${id}/restore`);
 }
 
-export async function getKanban(): Promise<KanbanResponse> {
-  const res = await http.get('/kanban');
+export async function getKanban(pages: Record<string, number> = {}): Promise<KanbanResponse> {
+  const res = await http.get('/kanban', { params: pages });
   return res.data;
 }
 
@@ -276,4 +276,9 @@ export async function createBackup(): Promise<{ fileName: string }> {
 export async function checkExpiry(limit = 25, force = false): Promise<{ checked: number; active: number; possiblyExpired: number; expired: number; unverifiable: number }> {
   const res = await http.post('/jobs/check-expiry', { limit, force }, { timeout: 180000 });
   return res.data;
+}
+
+export type Draft = { id: number; title: string; company: string | null; score: number; downloadUrl: string };
+export async function getDrafts(): Promise<Draft[]> {
+  return (await http.post('/cv/shortlist', {}, { timeout: 30000 })).data;
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ApplicationPack, GeneratedAnswer, HistoryAnswer } from '../types';
+import type { AnswersResponse, ApplicationPack, GeneratedAnswer, HistoryAnswer } from '../types';
 import * as api from '../services/api';
 import { useToast } from '../context/ToastContext';
 import { Icon } from './icons';
@@ -79,6 +79,9 @@ export function AssistantPanel({ jobId, initialHistory }: AssistantPanelProps) {
   const [history, setHistory] = useState<HistoryAnswer[]>(initialHistory || []);
   const [showHistory, setShowHistory] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const [questions, setQuestions] = useState('');
+  const [custom, setCustom] = useState<AnswersResponse | null>(null);
+  const [asking, setAsking] = useState(false);
   const startedRef = useRef(false);
 
   const loadHistory = useCallback(async () => {
@@ -114,6 +117,24 @@ export function AssistantPanel({ jobId, initialHistory }: AssistantPanelProps) {
     startedRef.current = true;
     generateAll('profesional', '500');
   }, [generateAll]);
+
+  const answerQuestions = async (force: boolean) => {
+    if (questions.split(/\r?\n/).filter(line => line.trim()).length > 20) {
+      toast('Puedes enviar hasta 20 preguntas por vez.', 'error');
+      return;
+    }
+    setAsking(true);
+    try {
+      setCustom(await api.generateAnswers({
+        jobId, questions, tone, maxChars: Number(maxChars) || null, extraInstructions, force,
+      }));
+      await loadHistory();
+    } catch (err) {
+      toast(api.getErrorText(err, 'No se pudieron responder las preguntas.'), 'error');
+    } finally {
+      setAsking(false);
+    }
+  };
 
   const regenerateTopic = async (topic: string) => {
     setBusyTopic(topic);
@@ -226,6 +247,27 @@ export function AssistantPanel({ jobId, initialHistory }: AssistantPanelProps) {
           </p>
         )}
       </div>
+
+      <section className="card space-y-3 p-4">
+        <label className="label" htmlFor="application-questions">Preguntas del formulario</label>
+        <textarea id="application-questions" className="input min-h-28" maxLength={6000}
+          placeholder="Pega una pregunta por línea (hasta 20). Se usarán el tono y el límite indicados arriba."
+          value={questions} disabled={asking} onChange={e => { setQuestions(e.target.value); setCustom(null); }} />
+        <button type="button" className="btn-primary px-3 py-2 text-xs" disabled={asking || !questions.trim()}
+          onClick={() => answerQuestions(!!custom)}>
+          {asking ? 'Preparando respuestas…' : custom ? 'Volver a responder' : 'Responder preguntas'}
+        </button>
+        {custom?.warning && <p className="text-xs text-muted">{custom.warning}</p>}
+        {custom?.answers.map((item, i) => (
+          <div key={i} className="space-y-2 border-t border-border pt-3">
+            <p className="text-sm font-medium">{item.question}</p>
+            <p className="whitespace-pre-wrap text-sm">{item.answer}</p>
+            <button type="button" className="btn-secondary px-2 py-1 text-xs" onClick={() => handleCopy(item.answer, 'custom-' + i)}>
+              {copied === 'custom-' + i ? 'Copiado' : 'Copiar respuesta'} · {item.charCount} caracteres
+            </button>
+          </div>
+        ))}
+      </section>
 
       {generating && answers.length === 0 && (
         <div className="space-y-3">

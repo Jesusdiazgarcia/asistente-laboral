@@ -1,5 +1,5 @@
 import { saveJobOffersBatch } from './jobStorage';
-import { safeGoto, sleep } from './scraperUtils';
+import { PortalResponseError, safeGoto, sleep } from './scraperUtils';
 import { getRandomDelay, checkForCaptcha } from './botHelpers';
 import { runBot, type ScrapeAction } from './botRunner';
 import { enrichJobsConcurrently } from './botFetch';
@@ -10,7 +10,7 @@ import type { JobOfferPayload } from '../types';
 /** Lógica de extracción para Chiletrabajos.cl (página pública de búsqueda). */
 const scrapeChiletrabajos: ScrapeAction = async ({ page, keyword, db, aiInstructions, stats, maxPages, shouldStop }) => {
   if (!page) return;
-  let currentUrl = `https://www.chiletrabajos.cl/encuentra-un-empleo?2=&q=${encodeURIComponent(keyword)}`;
+  let currentUrl = `https://www.chiletrabajos.cl/encuentra-un-empleo?2=${encodeURIComponent(keyword)}`;
   let pageNum = 1;
   const visited = new Set<string>();
 
@@ -22,6 +22,7 @@ const scrapeChiletrabajos: ScrapeAction = async ({ page, keyword, db, aiInstruct
     try {
       await safeGoto(page, currentUrl);
       if (await checkForCaptcha(page)) {
+        stats.blocked = 'El portal solicita una verificación. Búsqueda detenida.';
         stats.errors++;
         console.log('[Chiletrabajos] ⚠️ CAPTCHA/bloqueo detectado. Se omite esta palabra clave.');
         await logApplicationEvent(keyword, 'Chiletrabajos', 'Aviso', 'CAPTCHA detectado; búsqueda omitida');
@@ -115,6 +116,7 @@ const scrapeChiletrabajos: ScrapeAction = async ({ page, keyword, db, aiInstruct
       pageNum++;
       await sleep(getRandomDelay(1500, 2800));
     } catch (err: any) {
+      if (err instanceof PortalResponseError) stats.blocked = err.message;
       stats.errors++;
       console.error(`[Chiletrabajos] Error en página ${pageNum}:`, err?.message || err);
       await logApplicationEvent(keyword, 'Chiletrabajos', 'Error', err?.message || 'Error de página');

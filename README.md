@@ -70,6 +70,16 @@ Las claves se leen solo en el backend. La interfaz nunca las muestra ni las soli
 
 ## 3. Funciones principales
 
+### Prioridad y revisión de ofertas
+
+- En **Ofertas**, el buscador agrupa cargos relacionados con un diccionario local y conserva otros términos como la comuna. El cargo deseado influye en la afinidad, nunca acredita una habilidad.
+- **Prioridad de postulación** suma la compatibilidad, el ajuste aprendido, hasta 8 puntos por antigüedad y entre −5 y 5 por sueldo. Cuando falta el sueldo o la pretensión, ese ajuste es cero. Se descuentan 30 puntos por alertas de posible cobro o petición de datos sensibles, 20 por un conflicto de experiencia o 4 por requisitos pendientes de confirmar. La prioridad se expresa en puntos y puede superar 100.
+- Las alertas se basan en frases de la oferta. Pueden pasar por alto condiciones o interpretar mal una frase. No clasifican una empresa como fraudulenta ni descartan automáticamente. Las descripciones de menos de 100 caracteres se marcan como preliminares. Al encontrar una descripción más completa, el bot actualiza la ficha sin alterar las postulaciones.
+- El detalle señala posibles republicaciones del mismo portal con igual empresa, cargo y ubicación entre 3 y 90 días antes. **Comparar** reúne hasta tres ofertas. La pestaña **Entrevista** ofrece cuatro preguntas y sugerencias locales. Al abandonar la pestaña se borran las respuestas.
+- Al abrir el panel principal se preparan localmente hasta tres CV en PDF para ofertas de los últimos 30 días con al menos 85 % de compatibilidad, descripción suficiente y sin alertas o requisitos pendientes. Se reutilizan mientras no cambien los datos pertinentes. Nunca se envían automáticamente.
+- **Estadísticas** incluye resultados por portal, empresas frecuentes, brechas de habilidades y medianas por familia con un mínimo de cinco sueldos. Se muestra una franja sugerida en hora de Santiago cuando hay al menos 15 publicaciones con hora en tres días. Es una referencia del historial local.
+- Una denegación HTTP 403, un límite 429 o una verificación manual detienen la búsqueda de ese portal. La disponibilidad de una publicación antigua no se deduce de un enlace anterior incompleto.
+
 ### Ofertas y compatibilidad
 - **Compatibilidad 0–100 explicable** con el motor local ponderado: habilidades (30), experiencia (20), cargo (15), formación (10), ubicación (10), modalidad (5), sueldo (5) y preferencias (5). Cada criterio muestra su puntaje, peso y motivo; los criterios sin datos no se inventan ni penalizan.
 - **Estados de compatibilidad:** Excelente, Alta, Media, Baja y Muy baja, con color, emoji, recomendación y nivel de confianza.
@@ -92,7 +102,7 @@ Las claves se leen solo en el backend. La interfaz nunca las muestra ni las soli
 - **Paquete de 8 respuestas** por oferta: presentación, carta de presentación, experiencia relevante, motivación, disponibilidad, pretensión salarial, conocimientos técnicos y preguntas frecuentes.
 - Se generan al abrir la pestaña «Asistente», son **editables**, muestran contador de caracteres, límite configurable, avisos de recorte o de información insuficiente, y botones para **copiar, copiar todo y regenerar** (todo el paquete o una respuesta).
 - **Tono** (profesional, cercano, directo) e indicaciones adicionales opcionales.
-- **Historial de respuestas** por oferta. Los borradores de preguntas libres reutilizan respuestas anteriores muy similares (≥ 0.82 de similitud).
+- **Historial de respuestas** por oferta. En el asistente puedes pegar hasta 20 preguntas, una por línea. Solo se reutilizan respuestas si coinciden la pregunta, la oferta, el perfil, el CV y las opciones de redacción.
 - La IA nunca debe inventar experiencia, estudios ni habilidades: si falta información, la respuesta lo dice. El contenido de las ofertas se trata como dato no confiable (se neutralizan intentos de inyección de instrucciones).
 
 ### CV personalizado
@@ -104,13 +114,13 @@ Las claves se leen solo en el backend. La interfaz nunca las muestra ni las soli
 - **Disponibles:** Computrabajo, Indeed, Trabajando, Chiletrabajos (navegador con Playwright) y GetOnBoard (API JSON pública + datos estructurados).
 - **Por bot:** ejecutar ahora, detener de forma segura, pausar/reanudar programación, palabras clave propias, frecuencia en horas (0 = solo manual), máximo de páginas (1–10), duración máxima y próximo inicio programado.
 - **Panel de bots:** estado en tiempo real (SSE), última ejecución e historial por bot, historial general, registro de errores por oferta y actividad en vivo.
-- Los bots pueden ejecutarse desde el programador según la frecuencia configurada (por defecto 4 h), con bloqueo para evitar ejecuciones simultáneas, límite de 3 rondas y cierre garantizado del navegador.
+- Los bots pueden ejecutarse desde el programador según la frecuencia configurada (por defecto 4 h), con bloqueo para evitar ejecuciones simultáneas, una ronda de términos configurados y hasta tres búsquedas relacionadas en la segunda ronda y cierre garantizado del navegador.
 - Solo leen ofertas públicas; no inician sesión, no pagan ni postulan.
 
 ### Notificaciones
 - Campana con contador de no leídas, panel desplegable, prioridades y enlace a la oferta/sección.
 - Avisos por: nuevas ofertas de alta compatibilidad, posibles vencimientos, recordatorios de seguimiento de postulaciones, errores/recuperación de IA, respaldos y fin de ejecución de bots.
-- Avisos opcionales del navegador (solo prioridad alta si concedes permiso).
+- Avisos opcionales del navegador (solo prioridad alta si el permiso ya está concedido).
 - Botón «Actualizar» en la campana y en Configuración para revisar vencimientos y novedades.
 
 ### Preferencias aprendidas
@@ -155,7 +165,7 @@ cd backend
 npm test
 ```
 
-El script compila (`tsc`) y ejecuta `node --test tests/integration.test.mjs` con **12 pruebas de integración** sobre una **copia temporal de la base real** (nunca la base real) y un proveedor de IA falso local. Cubren:
+El script compila con `tsc` y ejecuta 28 pruebas con bases temporales, un perfil ficticio y un proveedor de IA simulado. No necesita la base personal ni credenciales. Incluye una instalación limpia, una migración y un historial de 5001 ofertas para verificar la paginación.
 
 1. Inicialización/migración con respaldo previo.
 2. Salud, CORS local y cabeceras.
@@ -169,6 +179,8 @@ El script compila (`tsc`) y ejecuta `node --test tests/integration.test.mjs` con
 10. Estadísticas, notificaciones y preferencias.
 11. Vencimientos (clasificación de disponibilidad).
 12. Asistente local y generación/validación/descarga de CV PDF (incluye ruta traversal).
+
+También se comprueban las respuestas sin respaldo en el perfil, las actualizaciones manuales durante el análisis, la recuperación tras un cierre inesperado, los errores de los bots y el aislamiento de respuestas por empresa.
 
 Frontend: `cd frontend && npm run build` (verifica TypeScript y genera el bundle de producción).
 
@@ -196,7 +208,7 @@ Frontend: `cd frontend && npm run build` (verifica TypeScript y genera el bundle
 - No hay autenticación de usuarios: está diseñada como aplicación personal en tu equipo local.
 - Las notificaciones del navegador requieren tu permiso explícito y que la pestaña/ventana esté abierta al generarse.
 - La dependencia `node-cron` permanece instalada por compatibilidad, pero la programación actual usa la frecuencia configurable por bot (`frequency_hours`).
-- Las pruebas de integración pueden crear PDFs temporales en `backend/uploads/cv-generated/` (carpeta ignorada por Git); se recomienda limpiarla si ejecutas pruebas con frecuencia.
+- Los PDF, la caché y las bases de prueba se crean en un directorio temporal que la suite elimina al terminar.
 
 ---
 
@@ -281,3 +293,13 @@ Las capturas se tomaron durante la verificación con una copia temporal de la ba
 - **No aparecen ofertas recientes en Estadísticas:** los rangos cortos solo cuentan ofertas ingresadas en ese período; usa «Todo» para ver el historial completo.
 - **Quieres recuperar una oferta descartada:** actívala en «Incluir descartadas» dentro de Filtros avanzados y pulsa «Restaurar», o cámbiale el estado desde su detalle.
 - **Respaldos:** se guardan en `backups/`; puedes crear uno manual desde Configuración. Para restaurar, detén el backend, reemplaza `database.sqlite` por el archivo de respaldo y vuelve a iniciar.
+
+## Indeed y Computrabajo en Chile
+
+Los bots leen resultados públicos y detienen la consulta ante un bloqueo. Un HTTP 403 no indica que no haya vacantes.
+
+También se pueden importar resultados de una fuente autorizada desde la carpeta `backend`. Tras `npm run build`, el comando `npm run import:portals` lee por entrada estándar una lista JSON de hasta 200 ofertas y solo valida. Con `npm run import:portals -- --save` guarda las filas válidas y calcula compatibilidad local. Las conexiones del chat no se transfieren al programa ni a las búsquedas programadas.
+
+Cada fila necesita `url`, `title` y `active` con valor booleano verdadero confirmado por la fuente. El importador no comprueba la vigencia en línea. Admite `company`, `location`, `description`, `salary_text`, `published_at` y `expires_at` (fechas ISO). No incluir credenciales ni datos del postulante. Solo se aceptan enlaces de vacante reconocidos. Si el aviso ya existe se conserva su estado de postulación.
+
+La prueba `node tests/portal-smoke.cjs` usa Chromium con HTML simulado y sin conexiones a los portales. Las pruebas de almacenamiento forman parte de `npm test`.

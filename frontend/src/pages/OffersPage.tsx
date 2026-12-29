@@ -1,6 +1,7 @@
+import { CompareOffers } from '../components/CompareOffers';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import type { SavedFilter } from '../types';
+import type { Job, SavedFilter } from '../types';
 import * as api from '../services/api';
 import { useJobsQuery } from '../hooks/useJobsQuery';
 import { useToast } from '../context/ToastContext';
@@ -31,7 +32,7 @@ interface InitialState {
 /** Lee filtros iniciales desde localStorage y parámetros de URL (enlaces desde notificaciones/dashboard). */
 function readInitial(search: URLSearchParams): InitialState {
   let filters: Partial<JobFilters> = {};
-  let sort = 'relevance';
+  let sort = 'priority';
   let pageSize = 12;
   let showFilters = false;
   try {
@@ -95,6 +96,12 @@ export function OffersPage() {
 
   const [showFilters, setShowFilters] = useState(initial.showFilters);
   const [modalJobId, setModalJobId] = useState<number | null>(initial.jobId);
+  const [comparison, setComparison] = useState<Job[]>([]);
+  const compare = (job: Job) => {
+    if (comparison.some(item => item.id === job.id)) setComparison(comparison.filter(item => item.id !== job.id));
+    else if (comparison.length < 3) setComparison([...comparison, job]);
+    else toast('Quita una oferta para comparar otra.', 'info');
+  };
   const [savedFilters, setSavedFilters] = useState<SavedFilter[]>([]);
 
   // Limpiar parámetros de filtros de la URL una vez aplicados; conservar ?job si existe
@@ -182,7 +189,7 @@ export function OffersPage() {
           <input
             type="search"
             className="input pl-9"
-            placeholder="Buscar por cargo, empresa, habilidad o palabra clave…"
+            placeholder="Buscar cargos relacionados, empresas o habilidades…"
             value={filters.q}
             onChange={(e) => updateFilters({ q: e.target.value })}
             aria-label="Buscar ofertas"
@@ -197,7 +204,7 @@ export function OffersPage() {
           <Icon name="filter" className="h-4 w-4" />Filtros avanzados
           {activeCount > 0 && <span className="rounded-full bg-primary px-1.5 text-[10px] font-bold text-white">{activeCount}</span>}
         </button>
-        <select className="input w-auto" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Ordenar ofertas">
+        <select className="input w-auto max-w-full" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Ordenar ofertas">
           {SORT_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
         </select>
         <select className="input hidden w-auto sm:block" value={pageSize} onChange={(e) => setPageSize(Number(e.target.value))} aria-label="Ofertas por página">
@@ -208,6 +215,9 @@ export function OffersPage() {
         </button>
       </div>
 
+      {sort === 'priority' && <p className="text-xs text-muted">
+        La prioridad combina compatibilidad, antigüedad, sueldo y preferencias. Revisa el detalle para ver los ajustes y alertas.
+      </p>}
       {showFilters && (
         <FiltersPanel
           filters={effectiveFilters}
@@ -221,6 +231,7 @@ export function OffersPage() {
         />
       )}
 
+      <CompareOffers jobs={comparison.map(j => data?.jobs.find(row => row.id === j.id) || j)} remove={compare} onOpen={openJob} />
       {/* Chips de filtros activos */}
       {chips.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
@@ -276,6 +287,8 @@ export function OffersPage() {
               <JobCard
                 key={job.id}
                 job={job}
+                onCompare={compare}
+                selected={comparison.some(item => item.id === job.id)}
                 onOpen={openJob}
                 onToggleFavorite={toggleFavorite}
                 onDiscard={discard}

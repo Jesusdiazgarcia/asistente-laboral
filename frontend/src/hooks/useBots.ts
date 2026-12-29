@@ -13,6 +13,7 @@ export interface LiveLogEntry {
 
 const STATUS_TEXT: Record<string, string> = {
   running: 'ejecutándose',
+  stopped: 'detenido',
   stopping: 'deteniéndose',
   paused: 'en pausa',
   resumed: 'reanudado',
@@ -70,17 +71,17 @@ export function useBots() {
     if (event.type !== 'bot') return;
     const platform = typeof event.platform === 'string' ? event.platform : 'Sistema';
     const status = typeof event.status === 'string' ? event.status : '';
-    const stats = event.stats as { totalNew?: number; totalFound?: number; errors?: number } | undefined;
+    const stats = event.stats as { jobsNew?: number; jobsFound?: number; errors?: number } | undefined;
     let message = STATUS_TEXT[status] || status || 'evento';
     if (status === 'running' && stats) {
       const parts: string[] = [];
-      if (typeof stats.totalFound === 'number') parts.push(`${stats.totalFound} encontradas`);
-      if (typeof stats.totalNew === 'number') parts.push(`${stats.totalNew} nuevas`);
+      if (typeof stats.jobsFound === 'number') parts.push(`${stats.jobsFound} encontradas`);
+      if (typeof stats.jobsNew === 'number') parts.push(`${stats.jobsNew} nuevas`);
       if (typeof stats.errors === 'number' && stats.errors > 0) parts.push(`${stats.errors} errores`);
       if (parts.length) message += ` · ${parts.join(' · ')}`;
     }
     if (status === 'finished' || status === 'done' || status === 'error') {
-      const summary = [typeof event.new === 'number' ? `${event.new} nuevas` : null, typeof event.found === 'number' ? `${event.found} encontradas` : null].filter(Boolean);
+      const summary = [typeof stats?.jobsNew === 'number' ? `${stats?.jobsNew} nuevas` : null, typeof stats?.jobsFound === 'number' ? `${stats?.jobsFound} encontradas` : null].filter(Boolean);
       if (summary.length) message += ` · ${summary.join(' · ')}`;
     }
     setLive((prev) => [

@@ -23,7 +23,7 @@ dotenv.config();
  *     sin IA para dejar cuota al asistente interactivo).
  */
 
-const DATA_DIR = path.join(__dirname, '../../data');
+const DATA_DIR = process.env.LOCAL_DATA_DIR || path.join(__dirname, '../../data');
 const USAGE_FILE = path.join(DATA_DIR, 'gemini_usage.json');
 
 /** Estado persistido: fecha (UTC) + contador por modelo + llamadas del filtro. */

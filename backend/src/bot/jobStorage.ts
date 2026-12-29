@@ -1,3 +1,4 @@
+import { portalLink } from './portalLinks';
 import type {
   AIStatus,
   CandidateContext,
@@ -32,6 +33,8 @@ function chunkArray<T>(arr: T[], size: number): T[][] {
 export function normalizeJobUrl(url: string): string {
   const trimmedUrl = url?.trim() || '';
   if (!trimmedUrl) return '';
+  const portal = portalLink(trimmedUrl);
+  if (portal) return portal.url;
   try {
     const parsed = new URL(trimmedUrl);
     parsed.hash = '';
@@ -104,36 +107,81 @@ export async function saveJobOffersBatch(
   if (!jobs || jobs.length === 0) return stats;
 
   // 1. Normalizar URLs y deduplicar dentro del mismo lote
-  const byUrl = new Map<string, JobOfferPayload>();
-  for (const job of jobs) {
+  const byIdentity = new Map<string, JobOfferPayload>();
+  for (let job of jobs) {
     if (!job || !job.title || !job.url) continue;
+    const link = portalLink(job.url);
+    if (link && link.platform === job.platform) job = { ...job, source_job_id: link.id };
     const normalizedUrl = normalizeJobUrl(job.url);
     if (!normalizedUrl) continue;
     const cleanJob: JobOfferPayload = { ...job, title: truncate(String(job.title), 300), url: normalizedUrl };
-    if (!byUrl.has(normalizedUrl)) {
-      byUrl.set(normalizedUrl, cleanJob);
+    const identity = link ? link.platform + ':' + link.id : normalizedUrl;
+    if (!byIdentity.has(identity)) {
+      byIdentity.set(identity, cleanJob);
     } else {
-      // Mismo URL en el lote: conservar la descripción más completa
-      const prev = byUrl.get(normalizedUrl)!;
+      // Mismo aviso en el lote: conservar la descripción más completa
+      const prev = byIdentity.get(identity)!;
       if ((cleanJob.summary || '').length > (prev.summary || '').length) {
-        byUrl.set(normalizedUrl, { ...prev, ...cleanJob, summary: cleanJob.summary });
+        byIdentity.set(identity, { ...prev, ...cleanJob, summary: cleanJob.summary });
       }
     }
   }
-  const batchUnique = Array.from(byUrl.values());
+  const batchUnique = Array.from(byIdentity.values());
   if (batchUnique.length === 0) return stats;
 
   // 2. Duplicados exactos por URL ya guardados
-  const existingUrls = new Set<string>();
+  const known = new Map<string, JobRecord>();
   for (const chunk of chunkArray(batchUnique, 150)) {
     const placeholders = chunk.map(() => '?').join(',');
-    const rows = await db.all(`SELECT url FROM job_offers WHERE url IN (${placeholders})`, chunk.map((j) => j.url));
-    for (const row of rows) existingUrls.add(normalizeJobUrl(row.url));
+    const rows = await db.all(`SELECT * FROM job_offers WHERE url IN (${placeholders})`, chunk.map((j) => j.url));
+    for (const row of rows) known.set(normalizeJobUrl(row.url), row);
   }
-  const candidates = batchUnique.filter((job) => !existingUrls.has(job.url));
-  if (candidates.length === 0) return stats;
-
+  // Las importaciones anteriores guardaron enlaces /rc/clk de Indeed y otros slugs de Computrabajo.
+  const keyById = new Map<string, string>();
+  for (const job of batchUnique) {
+    const link = portalLink(job.url);
+    if (link && !known.has(job.url)) keyById.set(link.platform + ':' + link.id, job.url);
+  }
+  if (keyById.size) {
+    const previous = await db.all("SELECT id, url FROM job_offers WHERE platform IN ('Indeed','Computrabajo') ORDER BY is_duplicate, id");
+    for (const prev of previous) {
+      const link = portalLink(prev.url);
+      if (!link) continue;
+      const wanted = keyById.get(link.platform + ':' + link.id);
+      if (wanted && !known.has(wanted)) known.set(wanted, await db.get('SELECT * FROM job_offers WHERE id = ?', prev.id));
+    }
+  }
   const ctx = options.ctx || (await buildCandidateContext());
+  const candidates: JobOfferPayload[] = [];
+  let refreshed = 0;
+  for (const payload of batchUnique) {
+    let existing = known.get(payload.url);
+    if (!existing && payload.platform === 'Trabajando' && /^\d+$/.test(payload.source_job_id || '')) {
+      const legacy = 'https://www.trabajando.cl/empleos/ofertas/' + payload.source_job_id;
+      existing = await db.get('SELECT * FROM job_offers WHERE platform = ? AND (source_job_id = ? OR url = ?) ORDER BY is_duplicate LIMIT 1',
+        [payload.platform, payload.source_job_id, legacy]);
+      if (existing?.url === legacy) {
+        await db.run('UPDATE job_offers SET url = ?, source_job_id = ?, availability_checked_at = NULL, availability_detail = NULL WHERE id = ?', payload.url, payload.source_job_id, existing.id);
+      }
+    }
+    if (!existing) {
+      candidates.push(payload);
+      continue;
+    }
+    stats.duplicates++;
+    if ((payload.summary?.length ?? 0) <= (existing.summary?.length ?? 0) + 40) continue;
+    const target = existing.canonical_job_id
+      ? await db.get('SELECT * FROM job_offers WHERE id = ?', existing.canonical_job_id)
+      : existing;
+    if (!target) continue;
+    await mergeIntoCanonical(db, target, {
+      ...parseJobDetails(payload), location: payload.location, company: payload.company, expires_at: payload.expires_at, benefits: toTextOrNull(payload.benefits),
+    }, ctx);
+    refreshed++;
+  }
+  if (refreshed) emitEvent('jobs', { action: 'refreshed', count: refreshed });
+  if (!candidates.length) return stats;
+
   const instructions = (aiInstructions ?? ctx.profile.aiInstructions ?? '').trim();
   const now = nowIso();
 
@@ -193,7 +241,7 @@ export async function saveJobOffersBatch(
         compatibility_updated_at: canonical.compatibility_updated_at || null,
         compatibility_profile_hash: canonical.compatibility_profile_hash || null,
         compatibility_cv_hash: canonical.compatibility_cv_hash || null,
-        ai_status: canonical.ai_status || 'Evaluada localmente',
+        ai_status: 'Evaluada localmente',
         ai_error: null,
         ai_attempts: 0,
         is_favorite: 0,
@@ -259,7 +307,7 @@ export async function saveJobOffersBatch(
       platform: payload.platform,
     };
     const localDetails: CompatibilityDetails = analyzeCompatibilityLocal(jobForAnalysis, ctx);
-    const initialAiStatus: AIStatus = instructions ? 'Pendiente de análisis' : 'Evaluada localmente';
+    const initialAiStatus: AIStatus = instructions ? 'En análisis' : 'Evaluada localmente';
 
     const newId = await insertRow(db, {
       title: payload.title,
@@ -292,6 +340,7 @@ export async function saveJobOffersBatch(
       compatibility_profile_hash: ctx.profileHash,
       compatibility_cv_hash: ctx.cvHash,
       ai_status: initialAiStatus,
+      ai_last_attempt_at: instructions ? now : null,
       ai_attempts: 0,
       is_favorite: 0,
       status_changed_at: now,
@@ -342,10 +391,17 @@ export async function saveJobOffersBatch(
 
   // 5. Evaluar con IA (o evaluación local) las ofertas nuevas y aplicar estados independientes
   if (newlyInserted.length > 0) {
-    const outcomes = await evaluateJobsBatch(newlyInserted, instructions, ctx);
-    for (let i = 0; i < newlyInserted.length; i++) {
-      await applyJobAIOutcome(db, newlyInserted[i], outcomes[i]);
-      if (outcomes[i].status === 'Descartada' && outcomes[i].approved === false) stats.discarded++;
+    try {
+      const outcomes = await evaluateJobsBatch(newlyInserted, instructions, ctx);
+      for (let i = 0; i < newlyInserted.length; i++) {
+        if (await applyJobAIOutcome(db, newlyInserted[i], outcomes[i])) stats.discarded++;
+      }
+    } finally {
+      if (instructions) await db.run(
+        `UPDATE job_offers SET ai_status = 'Pendiente de reintento'
+         WHERE ai_status = 'En análisis' AND id IN (${newlyInserted.map(() => '?').join(',')})`,
+        newlyInserted.map(j => j.id)
+      );
     }
     emitEvent('jobs', { action: 'added', count: newlyInserted.length });
   }
@@ -357,6 +413,10 @@ export async function saveJobOffersBatch(
 async function mergeIntoCanonical(db: any, canonical: JobRecord, incoming: Record<string, any>, ctx: CandidateContext): Promise<void> {
   const updates: Record<string, any> = {};
   const incomingSummary = typeof incoming.summary === 'string' ? incoming.summary : '';
+  if ((!canonical.location || canonical.location === 'Sin especificar') && incoming.location && incoming.location !== 'Sin especificar')
+    updates.location = incoming.location;
+  if ((!canonical.company || canonical.company === 'Empresa Oculta') && incoming.company && incoming.company !== 'Empresa Oculta')
+    updates.company = incoming.company;
   const currentSummary = canonical.summary || '';
   if (incomingSummary.length > currentSummary.length + 40) {
     updates.summary = incomingSummary;
@@ -410,7 +470,7 @@ async function mergeIntoCanonical(db: any, canonical: JobRecord, incoming: Recor
   }
   updates.search_norm = buildSearchText(
     updates.title ?? canonical.title,
-    canonical.company,
+    updates.company ?? canonical.company,
     updates.location ?? canonical.location,
     mergedSummary
   );

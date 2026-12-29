@@ -26,6 +26,8 @@ export function shouldKeepSearching(startTime: number, maxDurationMs = DEFAULT_S
   return Date.now() - startTime < maxDurationMs;
 }
 
+export class PortalResponseError extends Error {}
+
 /**
  * Navega a una URL de forma segura aplicando reintentos si falla por un timeout u otro error.
  * 
@@ -37,9 +39,15 @@ export function shouldKeepSearching(startTime: number, maxDurationMs = DEFAULT_S
 export async function safeGoto(page: Page, url: string, retries = 2) {
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      if (response && response.status() >= 400) {
+        const code = response.status();
+        const message = code === 429 ? 'Límite de solicitudes' : [401, 403].includes(code) ? 'Acceso denegado' : 'Error del portal';
+        throw new PortalResponseError(`${message} (HTTP ${code}). Búsqueda detenida.`);
+      }
       return;
     } catch (error) {
+      if (error instanceof PortalResponseError) throw error;
       if (attempt === retries) {
         throw error;
       }

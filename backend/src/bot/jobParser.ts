@@ -315,6 +315,14 @@ export function extractRequirements(summary: string): { must: string[]; nice: st
 
   for (const rawLine of lines) {
     const t = normalizeText(rawLine);
+    if (/^(requisitos deseables|deseables?|opcional|no excluyente)\b/.test(t)) {
+      mode = 'nice';
+      if (rawLine.includes(':')) {
+        const item = rawLine.slice(rawLine.indexOf(':') + 1).trim();
+        if (item) nice.push(truncate(item, 220));
+      }
+      continue;
+    }
     if (/^(requisitos|requerimientos|buscamos|necesitamos|se requiere|se solicita|perfil del cargo|que buscamos|funciones y requisitos|requisitos del cargo|requisitos excluyentes)/.test(t)) {
       mode = 'must';
       const rest = rawLine.replace(/^[^:]{2,50}:\s*/, '').trim();

@@ -1,17 +1,15 @@
-import { chromium } from 'playwright-extra';
-import stealthPlugin from 'puppeteer-extra-plugin-stealth';
+import { buildCandidateContext } from '../candidate';
+import { relatedRoles, relatedSearches } from '../opportunities';
+import { chromium } from 'playwright';
 import type { Browser, Page, BrowserContext } from 'playwright';
 import { getDb, logApplicationEvent } from '../db';
 import { sleep, shouldKeepSearching, DEFAULT_SEARCH_DURATION_MS } from './scraperUtils';
-import { getRandomUserAgent, getRandomDelay } from './botHelpers';
+import { getRandomDelay } from './botHelpers';
 import { updateBotStatus } from './botStatus';
 import { redactSensitive } from '../utils/security';
 import { emitEvent } from '../events';
 import { createNotification } from '../notifications';
 import { nowIso } from '../utils/text';
-
-// Plugin stealth (ya usado por el proyecto) para reducir detección automatizada
-chromium.use(stealthPlugin());
 
 /** Plataformas con una corrida en curso (evita ejecuciones simultáneas del mismo bot). */
 const runningBots = new Set<string>();
@@ -40,6 +38,7 @@ export interface BotRunStats {
   duplicates: number;
   discarded: number;
   errors: number;
+  blocked?: string;
 }
 
 export interface BotConfig {
@@ -82,10 +81,6 @@ export async function getBotConfig(platform: string): Promise<BotConfig> {
   return row as BotConfig;
 }
 
-function safeUserAgent(): string {
-  return getRandomUserAgent();
-}
-
 /** Cierra un navegador con tiempo máximo para no dejar procesos colgados. */
 async function closeBrowserSafely(browser: Browser | null): Promise<void> {
   if (!browser) return;
@@ -119,8 +114,6 @@ async function interruptibleSleep(ms: number, shouldStop: () => boolean): Promis
   }
 }
 
-const CONCURRENCY_LIMIT = 3;
-const MAX_ROUNDS = 3;
 
 /**
  * Ciclo de vida completo de un bot:
@@ -154,12 +147,11 @@ export async function runBot(
   let keywordLabel = '';
 
   try {
-    await db.run(
+    const inserted = await db.run(
       'INSERT INTO bot_runs (platform, started_at, status) VALUES (?, ?, ?)',
       [platformName, startedAt, 'running']
     );
-    const runRow = await db.get('SELECT last_insert_rowid() AS id');
-    runId = runRow?.id ?? null;
+    runId = inserted.lastID ?? null;
 
     const profileRow = await db.get('SELECT data FROM user_profile WHERE id = 1');
     if (!profileRow?.data) {
@@ -167,14 +159,20 @@ export async function runBot(
     }
     const profile = JSON.parse(profileRow.data);
     const config = await getBotConfig(platformName);
-    const rawKeywords = (config.keywords && config.keywords.trim()) || profile.keywords || 'desarrollador';
+    const rawKeywords = (config.keywords && config.keywords.trim()) || profile.keywords || '';
     keywordLabel = rawKeywords;
     const keywordList = String(rawKeywords)
       .split(',')
       .map((k: string) => k.trim())
       .filter((k: string) => k.length > 0)
       .slice(0, 12);
-    if (keywordList.length === 0) keywordList.push('desarrollador');
+    if (!keywordList.length) {
+      // Solo enviar nombres de cargos del diccionario, nunca el texto del CV.
+      const ctx = await buildCandidateContext(profile);
+      keywordList.push(...relatedRoles(ctx.skills.join(' ')).slice(0, 3).map(group => group[0]));
+      if (!keywordList.length) throw new Error('No se detectaron cargos de búsqueda en el perfil.');
+      keywordLabel = keywordList.join(', ');
+    }
 
     const aiInstructions = profile.aiInstructions || '';
     const maxDurationMs = Math.max(60000, Number(config.max_duration_ms) || DEFAULT_SEARCH_DURATION_MS);
@@ -182,9 +180,9 @@ export async function runBot(
     const needsBrowser = options.needsBrowser !== false;
 
     const shouldStop = () =>
-      stopRequests.has(platformName) || !shouldKeepSearching(startedMs, maxDurationMs);
+      !!stats.blocked || stopRequests.has(platformName) || !shouldKeepSearching(startedMs, maxDurationMs);
 
-    await logApplicationEvent('Global', platformName, 'Info', `Iniciando bot para: ${rawKeywords}`);
+    await logApplicationEvent('Global', platformName, 'Info', `Iniciando bot para: ${keywordLabel}`);
     await updateBotStatus(platformName, {
       status: 'running',
       keyword: rawKeywords,
@@ -199,7 +197,6 @@ export async function runBot(
       await closeBrowserSafely(browser);
       browser = await chromium.launch({
         headless: true,
-        args: ['--disable-blink-features=AutomationControlled'],
       });
       lastBrowserRestart = Date.now();
       return browser;
@@ -207,9 +204,11 @@ export async function runBot(
 
     if (needsBrowser) browser = await createBrowser();
 
-    let round = 1;
-    while (round <= MAX_ROUNDS && !shouldStop()) {
-      const beforeRound = stats.jobsNew + stats.duplicates;
+    // Segunda ronda con términos relacionados en vez de repetir las mismas páginas.
+    const batches = [keywordList, relatedSearches(keywordList)];
+    for (const [index, terms] of batches.entries()) {
+      if (!terms.length || shouldStop() || (index && stats.errors)) break;
+      const round = index + 1;
       if (needsBrowser && Date.now() - lastBrowserRestart > 15 * 60 * 1000) {
         await createBrowser();
       }
@@ -219,68 +218,62 @@ export async function runBot(
         if (shouldStop()) break;
       }
 
-      for (let i = 0; i < keywordList.length; i += CONCURRENCY_LIMIT) {
+      for (const keyword of terms) {
         if (shouldStop()) break;
-        const chunk = keywordList.slice(i, i + CONCURRENCY_LIMIT);
-        await Promise.all(chunk.map(async (keyword) => {
-          if (shouldStop()) return;
-          let context: BrowserContext | null = null;
-          let page: Page | null = null;
-          try {
-            if (needsBrowser) {
-              if (!browser) browser = await createBrowser();
-              context = await browser.newContext({
-                userAgent: safeUserAgent(),
-                locale: 'es-CL',
-                extraHTTPHeaders: {
-                  'Accept-Language': 'es-CL,es;q=0.9',
-                  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                },
-              });
-              page = await context.newPage();
-              page.setDefaultTimeout(25000);
-              page.setDefaultNavigationTimeout(45000);
-              // Bloquear recursos pesados innecesarios
-              await page.route('**/*', (route) => {
-                const type = route.request().resourceType();
-                if (['image', 'stylesheet', 'font', 'media'].includes(type)) route.abort().catch(() => {});
-                else route.continue().catch(() => {});
-              });
-            }
-            await scrapeAction({
-              page,
-              context,
-              keyword,
-              db,
-              searchStartTime: startedMs,
-              aiInstructions,
-              stats,
-              maxPages,
-              shouldStop,
+        let context: BrowserContext | null = null;
+        let page: Page | null = null;
+        try {
+          if (needsBrowser) {
+            if (!browser) browser = await createBrowser();
+            context = await browser.newContext({
+              locale: 'es-CL',
+              extraHTTPHeaders: {
+                'Accept-Language': 'es-CL,es;q=0.9',
+                Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+              },
             });
-          } catch (error: any) {
-            stats.errors++;
-            const msg = redactSensitive(error);
-            console.error(`[${platformName}] Error buscando "${keyword}":`, msg);
-            await logApplicationEvent(keyword, platformName, 'Error', msg);
-          } finally {
-            await closeContextSafely(context);
+            page = await context.newPage();
+            page.setDefaultTimeout(25000);
+            page.setDefaultNavigationTimeout(45000);
+            // Bloquear recursos pesados innecesarios
+            await page.route('**/*', (route) => {
+              const type = route.request().resourceType();
+              if (['image', 'stylesheet', 'font', 'media'].includes(type)) route.abort().catch(() => {});
+              else route.continue().catch(() => {});
+            });
           }
-        }));
+          await scrapeAction({
+            page,
+            context,
+            keyword,
+            db,
+            searchStartTime: startedMs,
+            aiInstructions,
+            stats,
+            maxPages,
+            shouldStop,
+          });
+        } catch (error: any) {
+          stats.errors++;
+          const msg = redactSensitive(error);
+          console.error(`[${platformName}] Error buscando "${keyword}":`, msg);
+          await logApplicationEvent(keyword, platformName, 'Error', msg);
+        } finally {
+          await closeContextSafely(context);
+        }
       }
 
       await updateBotStatus(platformName, { status: 'running', jobs_found: stats.jobsFound });
       emitEvent('bot', { platform: platformName, status: 'running', round, stats });
-      round++;
-
-      // Si una ronda completa no aportó ofertas nuevas ni duplicados, no repetir más
-      const afterRound = stats.jobsNew + stats.duplicates;
-      if (afterRound === beforeRound && round > 2) break;
     }
 
     if (stopRequests.has(platformName)) {
       finalStatus = 'stopped';
       await logApplicationEvent('Global', platformName, 'Info', 'Scraping detenido por el usuario');
+    } else if (stats.errors > 0) {
+      finalStatus = 'error';
+      fatalError = stats.blocked || `${stats.jobsFound ? 'Resultados parciales' : 'Búsqueda con errores'}: ${stats.errors} error(es), ${stats.jobsFound} ofertas encontradas. Revisa el registro del bot.`;
+      await logApplicationEvent('Global', platformName, 'Error', fatalError);
     } else {
       await logApplicationEvent('Global', platformName, 'Info', 'Scraping finalizado');
     }
@@ -307,7 +300,7 @@ export async function runBot(
         );
       }
       await updateBotStatus(platformName, {
-        status: finalStatus === 'error' ? 'error' : 'done',
+        status: finalStatus,
         jobs_found: stats.jobsFound,
         last_error: finalStatus === 'error' ? fatalError : null,
         finished_at: finishedAt,
@@ -328,7 +321,7 @@ export async function runBot(
           link: '/bots',
           dedupeKey: `bot_error:${platformName}:${finishedAt.slice(0, 13)}`,
         });
-      } else {
+      } else if (finalStatus === 'done') {
         await createNotification({
           type: 'bot_finished',
           title: `Búsqueda finalizada: ${platformName}`,

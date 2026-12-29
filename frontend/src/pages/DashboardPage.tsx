@@ -39,6 +39,8 @@ export function DashboardPage() {
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [activity, setActivity] = useState<ActivityResponse | null>(null);
   const [profile, setProfile] = useState<Profile | null>(null);
+  const [drafts, setDrafts] = useState<api.Draft[]>([]);
+  const [draftError, setDraftError] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -53,6 +55,8 @@ export function DashboardPage() {
         api.getProfile().catch(() => null),
       ]);
       setStats(s);
+      api.getDrafts().then(items => { setDrafts(items); setDraftError(false); })
+        .catch(() => { setDrafts([]); setDraftError(true); });
       setActivity(a);
       if (p) setProfile(p);
     } catch (err) {
@@ -69,7 +73,7 @@ export function DashboardPage() {
   }, [load]);
 
   useAppEvents((event) => {
-    if (!['jobs', 'bot', 'notification'].includes(String(event.type)) || document.visibilityState !== 'visible') return;
+    if (!['jobs', 'bot', 'notification', 'profile'].includes(String(event.type)) || document.visibilityState !== 'visible') return;
     if (timerRef.current) window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => load(true), 1800);
   });
@@ -89,7 +93,7 @@ export function DashboardPage() {
             <p className="text-xs font-semibold uppercase tracking-wide text-primary">{greeting}{name ? `, ${name}` : ''}</p>
             <h2 className="mt-1 text-xl font-bold sm:text-2xl">Tu búsqueda laboral, en resumen</h2>
             <p className="mt-1 max-w-2xl text-sm text-muted">
-              Datos reales de tu base local (historial completo). {k ? `Tienes ${k.totalActive} ofertas registradas y ${k.highCompatibility} con compatibilidad alta (≥75).` : 'Cargando indicadores…'}
+              Datos reales de tu base local (historial completo). {k ? `Tienes ${k.totalActive} ofertas activas y ${k.highCompatibility} con compatibilidad alta (≥75).` : 'Cargando indicadores…'}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -141,6 +145,16 @@ export function DashboardPage() {
             <span className="badge border-border bg-surface text-muted">Descartadas: <strong className="text-fg">{k.discarded}</strong></span>
             <span className="badge border-border bg-surface text-muted">Total encontradas: <strong className="text-fg">{k.totalFound}</strong></span>
           </div>
+
+          {draftError && <p className="text-sm text-muted">No se pudieron preparar los CV. Puedes generarlos desde cada oferta.</p>}
+          {drafts.length > 0 && <section className="card-pad space-y-2">
+            <h3 className="text-sm font-bold">CV listos para revisar</h3>
+            <p className="text-xs text-muted">Hasta tres ofertas de los últimos 30 días con compatibilidad desde 85 %, sin alertas detectadas. Los PDF se preparan localmente y no se envían.</p>
+            {drafts.map(d => <div key={d.id} className="flex items-center justify-between gap-3 border-t border-border py-2 text-sm">
+              <Link className="min-w-0 hover:text-primary" to={'/ofertas?job=' + d.id}>{d.title} · {d.company || 'Sin empresa'} · {d.score}%</Link>
+              <a className="btn-secondary shrink-0 px-2 py-1 text-xs" href={api.API_ORIGIN + d.downloadUrl}>Descargar CV</a>
+            </div>)}
+          </section>}
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <div className="card-pad lg:col-span-2">

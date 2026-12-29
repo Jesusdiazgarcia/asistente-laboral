@@ -186,6 +186,15 @@ export function evaluateDuplicatePair(a: ComparableJob, b: ComparableJob): Dupli
   if (locSim >= 0.8) reasons.push('Ubicación compatible');
   if (dateSim >= 0.6) reasons.push('Fecha de publicación cercana');
 
+  // Las cadenas publican el mismo texto para varias sucursales y jornadas.
+  if (a.platform === b.platform && (a.platform === 'Indeed' || a.platform === 'Computrabajo')
+      && a.source_job_id && b.source_job_id && a.source_job_id !== b.source_job_id
+      && ((a.title || '').trim().toLowerCase() !== (b.title || '').trim().toLowerCase()
+          || (a.location || '').trim().toLowerCase() !== (b.location || '').trim().toLowerCase())) {
+    highConfidence = false;
+    reasons.push('Avisos distintos del mismo portal con título o ubicación diferente');
+  }
+
   return { confidence, highConfidence, reasons, titleSim, companySim, descSim };
 }
 

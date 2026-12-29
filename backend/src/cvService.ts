@@ -9,7 +9,7 @@ import { sha256 } from './utils/text';
  * se guarda en caché local para no volver a leer el PDF en cada evaluación.
  */
 
-const DATA_DIR = path.join(__dirname, '../data');
+const DATA_DIR = process.env.LOCAL_DATA_DIR || path.join(__dirname, '../data');
 const CACHE_FILE = path.join(DATA_DIR, 'cv-cache.json');
 const MAX_CV_BYTES = 15 * 1024 * 1024;
 const MAX_CV_TEXT = 15000;

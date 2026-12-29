@@ -143,6 +143,21 @@ export function StatsPage() {
               <MiniBars data={c.applicationsPerWeek} color="bg-blue-500" />
             </ChartCard>
 
+            <ChartCard title="Resultados por portal" subtitle="Ofertas únicas incorporadas durante el período">
+              {c.portalResults.length ? <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead><tr>{['Portal','Ofertas','Postulaciones','Entrevistas'].map(t => <th key={t} className="py-2 pr-3 text-muted">{t}</th>)}</tr></thead>
+                  <tbody>{c.portalResults.map(p => <tr key={p.platform} className="border-t border-border">
+                    <th className="py-2 pr-3 font-medium">{p.platform}</th><td>{p.total}</td><td>{p.applied}</td><td>{p.interviews}</td>
+                  </tr>)}</tbody>
+                </table></div> : <p className="text-sm text-muted">Sin ofertas para este período.</p>}
+              <p className="mt-3 text-xs text-muted">{c.peak
+                ? 'Prueba revisar entre las ' + c.peak.label + ' (Santiago). Es la franja con más publicaciones registradas (' + c.peak.count + '), incluidas horas aproximadas.'
+                : 'Para recomendar un horario se necesitan 15 publicaciones con hora en al menos tres días.'}</p>
+            </ChartCard>
+            <ChartCard title="Empresas con más ofertas" subtitle="Se excluyen duplicados y empresas sin identificar">
+              <MiniBars data={c.employers} orientation="horizontal" color="bg-indigo-500" />
+            </ChartCard>
             <ChartCard title="Ofertas por portal">
               <MiniBars data={c.byPlatform} orientation="horizontal" color="bg-indigo-500" />
             </ChartCard>
@@ -160,7 +175,7 @@ export function StatsPage() {
             <ChartCard title="Tecnologías más solicitadas" subtitle="Detectadas en las ofertas del período">
               <MiniBars data={c.topTechnologies} orientation="horizontal" color="bg-violet-500" maxItems={12} />
             </ChartCard>
-            <ChartCard title="Habilidades que más te faltan" subtitle="Según la evaluación de compatibilidad de cada oferta">
+            <ChartCard title="Habilidades por acreditar" subtitle="Si ya las manejas, incluye ejemplos concretos en tu CV. Si no, prioriza las más solicitadas.">
               <MiniBars data={c.topMissingSkills} orientation="horizontal" color="bg-amber-500" maxItems={10} />
             </ChartCard>
 
@@ -183,6 +198,11 @@ export function StatsPage() {
                   <p className="text-sm font-bold">{formatClp(c.salaryPublished.max) || '—'}</p>
                 </div>
               </div>
+              <p className="mb-2 text-xs font-semibold">Mediana de sueldos por familia de cargos</p>
+              {c.salaryReferences.length ? c.salaryReferences.map(r => (
+                <div key={r.role} className="mb-2 flex justify-between gap-2 text-xs"><span className="capitalize">{r.role} ({r.count})</span><strong>{formatClp(r.median)}</strong></div>
+              )) : <p className="mb-2 text-xs text-muted">Aún no hay cinco sueldos publicados para una misma familia.</p>}
+              <p className="mb-3 text-xs text-muted">Referencia local basada en el punto medio de los rangos publicados. Puede incluir distintas jornadas.</p>
               <MiniBars data={c.salaryPublished.buckets} orientation="horizontal" color="bg-emerald-500" emptyText="Sin sueldos publicados en el período." />
               {c.salaryPublished.recent.length > 0 && (
                 <div className="mt-4 border-t border-border/70 pt-3">

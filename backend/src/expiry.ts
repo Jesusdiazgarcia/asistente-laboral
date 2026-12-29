@@ -76,6 +76,13 @@ export function classifyAvailability(
 /** Verifica una oferta concreta y guarda el resultado en la base de datos. */
 export async function checkJobAvailability(job: JobRecord): Promise<{ status: AvailabilityStatus; detail: string }> {
   const db = getDb();
+  // Las versiones anteriores componían enlaces sin slug. Un 404 ahí no demuestra que el aviso venció.
+  if (/^https:\/\/www\.trabajando\.cl\/empleos\/ofertas\/\d+\/?$/.test(job.url)) {
+    const detail = 'Enlace antiguo sin verificar. Se actualizará si la búsqueda encuentra de nuevo este aviso.';
+    await db.run("UPDATE job_offers SET availability_status = 'No verificable', availability_checked_at = ?, availability_detail = ? WHERE id = ?",
+      [nowIso(), detail, job.id]);
+    return { status: 'No verificable', detail };
+  }
   const res = await fetchHtml(job.url, 15000);
   const expiresAt = job.expires_at || null;
   // Puede venir de la fuente o de un plazo razonable según publicación (no se inventa vencimiento)

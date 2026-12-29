@@ -50,7 +50,7 @@ function candidateSummaryForPrompt(ctx: CandidateContext): string {
   const p = ctx.profile;
   const lines = [
     `Habilidades declaradas: ${p.skills || 'No especificadas'}`,
-    `Palabras clave / cargos buscados: ${p.keywords || 'No especificados'}`,
+    `Intereses de búsqueda (NO son habilidades ni experiencia): ${p.keywords || 'No especificados'}`,
     `Años de experiencia (perfil/CV): ${ctx.yearsExperience ?? 'No informado'}`,
     `Formación: ${ctx.educationLabel || 'No informada'}`,
     `Ubicación: ${ctx.locationText || 'No informada'}`,
@@ -353,7 +353,7 @@ export async function evaluateJobsBatch(
  * Aplica el resultado de la evaluación IA a una oferta ya insertada en la base de datos.
  * Escala los reintentos con espera exponencial y nunca descarta una oferta por un error de IA.
  */
-export async function applyJobAIOutcome(db: any, job: JobRecord, outcome: JobAIOutcome): Promise<void> {
+export async function applyJobAIOutcome(db: any, job: JobRecord, outcome: JobAIOutcome): Promise<boolean> {
   const now = nowIso();
   const prevAttempts = job.ai_attempts || 0;
   const attempts = outcome.attempted ? prevAttempts + 1 : prevAttempts;
@@ -373,17 +373,11 @@ export async function applyJobAIOutcome(db: any, job: JobRecord, outcome: JobAIO
   }
 
   const details = outcome.details;
-  const shouldDiscard =
-    aiStatus === 'Descartada' &&
-    outcome.approved === false &&
-    job.status === 'Pendiente';
-
   await db.run(
     `UPDATE job_offers SET
        compatibility_score = ?, compatibility_class = ?, compatibility_details = ?,
        compatibility_updated_at = ?, compatibility_profile_hash = ?, compatibility_cv_hash = ?,
-       ai_status = ?, ai_error = ?, ai_attempts = ?, ai_last_attempt_at = ?, ai_next_retry_at = ?,
-       status = ?, discarded_at = ?, status_changed_at = ?
+       ai_status = ?, ai_error = ?, ai_attempts = ?, ai_last_attempt_at = ?, ai_next_retry_at = ?
      WHERE id = ?`,
     [
       details.score,
@@ -397,13 +391,20 @@ export async function applyJobAIOutcome(db: any, job: JobRecord, outcome: JobAIO
       attempts,
       outcome.attempted ? now : job.ai_last_attempt_at || null,
       nextRetryAt,
-      shouldDiscard ? 'Descartado' : job.status,
-      shouldDiscard ? now : job.discarded_at || null,
-      shouldDiscard ? now : job.status_changed_at || null,
       job.id,
     ]
   );
 
+  // Comparar y cambiar en una sola sentencia para respetar ediciones durante la consulta.
+  let shouldDiscard = false;
+  if (aiStatus === 'Descartada' && outcome.approved === false && job.status === 'Pendiente') {
+    const change = await db.run(
+      `UPDATE job_offers SET status = 'Descartado', discarded_at = ?, status_changed_at = ?
+       WHERE id = ? AND status = 'Pendiente' AND status_changed_at IS ?`,
+      [now, now, job.id, job.status_changed_at ?? null]
+    );
+    shouldDiscard = change.changes === 1;
+  }
   if (shouldDiscard) {
     await db.run(
       'INSERT INTO job_status_history (job_id, from_status, to_status, note, created_at) VALUES (?, ?, ?, ?, ?)',
@@ -412,7 +413,7 @@ export async function applyJobAIOutcome(db: any, job: JobRecord, outcome: JobAIO
   }
 
   // Notificación para ofertas nuevas de alta compatibilidad (sin duplicar)
-  if ((job.is_duplicate || 0) === 0 && details.score >= 85 && !shouldDiscard) {
+  if ((job.is_duplicate || 0) === 0 && details.score >= 85 && !shouldDiscard && !details.review?.warnings.length && !details.review?.conflict) {
     await createNotification({
       type: 'high_compatibility',
       title: 'Nueva oferta con alta compatibilidad',
@@ -424,6 +425,7 @@ export async function applyJobAIOutcome(db: any, job: JobRecord, outcome: JobAIO
   }
 
   emitEvent('jobs', { action: 'evaluated', jobId: job.id, score: details.score, aiStatus });
+  return shouldDiscard;
 }
 
 /**
@@ -433,43 +435,61 @@ export async function applyJobAIOutcome(db: any, job: JobRecord, outcome: JobAIO
 export async function retryPendingAIJobs(limit = 5): Promise<{ processed: number; succeeded: number; failed: number }> {
   const db = getDb();
   const now = nowIso();
+  // Reservar el lote en SQLite evita que un reintento manual y el programado lo dupliquen.
   const rows: JobRecord[] = await db.all(
-    `SELECT * FROM job_offers
-     WHERE ai_status IN ('Pendiente de análisis', 'Pendiente de reintento')
-       AND (ai_next_retry_at IS NULL OR ai_next_retry_at <= ?)
-       AND COALESCE(ai_attempts, 0) < ?
-     ORDER BY created_at DESC LIMIT ?`,
-    [now, MAX_ATTEMPTS, limit]
+    `UPDATE job_offers SET ai_status = 'En análisis', ai_last_attempt_at = ?
+     WHERE id IN (SELECT id FROM job_offers
+       WHERE ai_status IN ('Pendiente de análisis', 'Pendiente de reintento')
+         AND (ai_next_retry_at IS NULL OR ai_next_retry_at <= ?)
+         AND COALESCE(ai_attempts, 0) < ? AND COALESCE(is_duplicate, 0) = 0
+       ORDER BY created_at ASC, id LIMIT ?)
+     RETURNING *`,
+    [now, now, MAX_ATTEMPTS, limit]
   );
   if (!rows.length) return { processed: 0, succeeded: 0, failed: 0 };
 
-  const ctx = await buildCandidateContext();
-  const instructions = (ctx.profile.aiInstructions || '').trim();
-  if (!instructions) {
+  try {
+    const ctx = await buildCandidateContext();
+    const instructions = (ctx.profile.aiInstructions || '').trim();
+    if (!instructions) {
+      await db.run(
+        `UPDATE job_offers SET ai_status = 'Evaluada localmente', ai_error = NULL, ai_next_retry_at = NULL
+         WHERE id IN (${rows.map(() => '?').join(',')})`,
+        rows.map((r) => r.id)
+      );
+      return { processed: rows.length, succeeded: rows.length, failed: 0 };
+    }
+
+    emitEvent('jobs', { action: 'retrying', count: rows.length });
+
+    const outcomes = await evaluateJobsBatch(rows, instructions, ctx);
+    let succeeded = 0;
+    let failed = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const job = { ...rows[i] };
+      job.ai_attempts = job.ai_attempts || 0;
+      const outcome = outcomes[i];
+      await applyJobAIOutcome(db, job, outcome);
+      if (outcome.status === 'Aprobada' || outcome.status === 'Descartada' || outcome.status === 'Evaluada localmente') succeeded++;
+      else failed++;
+    }
+    return { processed: rows.length, succeeded, failed };
+  } finally {
+    // Si se interrumpió el lote, no dejar los elementos sin procesar bloqueados.
     await db.run(
-      `UPDATE job_offers SET ai_status = 'Evaluada localmente', ai_error = NULL, ai_next_retry_at = NULL
-       WHERE id IN (${rows.map(() => '?').join(',')})`,
-      rows.map((r) => r.id)
+      `UPDATE job_offers SET ai_status = 'Pendiente de reintento', ai_next_retry_at = ?
+       WHERE ai_status = 'En análisis' AND ai_last_attempt_at = ? AND id IN (${rows.map(() => '?').join(',')})`,
+      [failureRetryAt(null), now, ...rows.map(r => r.id)]
     );
-    return { processed: rows.length, succeeded: rows.length, failed: 0 };
   }
+}
 
-  await db.run(
-    `UPDATE job_offers SET ai_status = 'En análisis', ai_last_attempt_at = ? WHERE id IN (${rows.map(() => '?').join(',')})`,
-    [now, ...rows.map((r) => r.id)]
+/** Al arrancar el proceso local ya no hay evaluaciones anteriores en ejecución. */
+export async function recoverInterruptedAIJobs(): Promise<number> {
+  const result = await getDb().run(
+    `UPDATE job_offers SET ai_status = CASE WHEN COALESCE(ai_attempts, 0) >= ?
+       THEN 'Error temporal' ELSE 'Pendiente de reintento' END, ai_next_retry_at = NULL
+     WHERE ai_status = 'En análisis'`, [MAX_ATTEMPTS]
   );
-  emitEvent('jobs', { action: 'retrying', count: rows.length });
-
-  const outcomes = await evaluateJobsBatch(rows, instructions, ctx);
-  let succeeded = 0;
-  let failed = 0;
-  for (let i = 0; i < rows.length; i++) {
-    const job = { ...rows[i] };
-    job.ai_attempts = job.ai_attempts || 0;
-    const outcome = outcomes[i];
-    await applyJobAIOutcome(db, job, outcome);
-    if (outcome.status === 'Aprobada' || outcome.status === 'Descartada' || outcome.status === 'Evaluada localmente') succeeded++;
-    else failed++;
-  }
-  return { processed: rows.length, succeeded, failed };
+  return result.changes ?? 0;
 }

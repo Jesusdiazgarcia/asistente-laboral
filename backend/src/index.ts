@@ -1,3 +1,4 @@
+import { recoverInterruptedAIJobs } from './bot/aiFilter';
 import 'dotenv/config';
 import { initDb, closeDb } from './db';
 import { createApp } from './app';
@@ -18,6 +19,7 @@ const HOST = process.env.HOST || '127.0.0.1';
  */
 export async function startServer() {
   await initDb();
+  await recoverInterruptedAIJobs();
   const app = createApp();
 
   const server = app.listen(PORT, HOST, () => {

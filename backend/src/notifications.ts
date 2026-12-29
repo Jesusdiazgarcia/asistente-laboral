@@ -159,6 +159,10 @@ export async function generatePeriodicNotifications(): Promise<number> {
       `SELECT id, title, company, compatibility_score FROM job_offers
        WHERE created_at >= ? AND COALESCE(is_duplicate, 0) = 0 AND status = 'Pendiente'
          AND compatibility_score >= 85
+         AND CASE WHEN json_valid(compatibility_details) THEN
+           COALESCE(json_array_length(compatibility_details, '$.review.warnings'), 0) = 0
+           AND COALESCE(json_extract(compatibility_details, '$.review.conflict'), 0) = 0
+         ELSE 1 END
        ORDER BY compatibility_score DESC LIMIT 15`,
       [since24h]
     );

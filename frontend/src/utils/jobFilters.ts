@@ -62,6 +62,7 @@ export const AI_STATUS_OPTIONS = [
   'Pendiente de reintento', 'Evaluada localmente',
 ];
 export const SORT_OPTIONS = [
+  { value: 'priority', label: 'Prioridad de postulación' },
   { value: 'relevance', label: 'Relevancia (compatibilidad + preferencias)' },
   { value: 'compatibility', label: 'Mayor compatibilidad' },
   { value: 'date', label: 'Más recientes' },

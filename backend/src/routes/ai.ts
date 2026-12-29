@@ -1,3 +1,4 @@
+import { prepareShortlist } from '../cv/shortlist';
 import { Router } from 'express';
 import { getDb } from '../db';
 import { asyncHandler, HttpError, parseId } from './http';
@@ -14,6 +15,9 @@ import { loadProfile } from '../candidate';
 import type { JobRecord, UserProfile } from '../types';
 
 const router = Router();
+router.post('/cv/shortlist', asyncHandler(async (_req, res) => {
+  res.json(await prepareShortlist());
+}));
 
 /** POST /api/ai/answers — respuestas a preguntas libres (reutiliza respuestas previas similares). */
 router.post('/ai/answers', asyncHandler(async (req, res) => {

@@ -1,3 +1,4 @@
+import { roleReason, reviewOffer } from './opportunities';
 import {
   CRITERIA_LABELS,
   CRITERIA_WEIGHTS,
@@ -139,7 +140,7 @@ export function analyzeCompatibilityLocal(job: Partial<JobRecord>, ctx: Candidat
     must: jobRequirements(job.requirements_must).length ? jobRequirements(job.requirements_must) : extractRequirements(job.summary || '').must,
     nice: jobRequirements(job.requirements_nice).length ? jobRequirements(job.requirements_nice) : extractRequirements(job.summary || '').nice,
   };
-  const hasCandidateSkills = ctx.skillTokens.size > 0 || ctx.keywords.length > 0;
+  const hasCandidateSkills = ctx.skills.length > 0;
 
   // --- 1. Habilidades técnicas (30) ---
   const matchedSkills: string[] = [];
@@ -166,17 +167,17 @@ export function analyzeCompatibilityLocal(job: Partial<JobRecord>, ctx: Candidat
       skillsEntry = { weight: CRITERIA_WEIGHTS.skills, score: null, reason: 'La oferta no detalla habilidades técnicas y el perfil no tiene suficiente información.' };
     } else {
       let hits = 0;
-      for (const t of titleTokens) if (ctx.candidateTokens.has(t)) hits++;
+      for (const t of titleTokens) if (ctx.skillTokens.has(t)) hits++;
       const roleOverlap = hits / titleTokens.size;
       if (roleOverlap > 0) {
         skillsEntry = { weight: CRITERIA_WEIGHTS.skills, score: Math.min(1, roleOverlap), reason: `El cargo comparte ${hits} de ${titleTokens.size} términos con tu perfil.` };
-      } else if (textNorm.length > 0 && ctx.candidateTokens.size > 0) {
+      } else if (textNorm.length > 0 && ctx.skillTokens.size > 0) {
         const jobTokens = new Set(tokenize(text).slice(0, 80));
-        const overlap = jaccard(jobTokens, ctx.candidateTokens);
+        const overlap = jaccard(jobTokens, ctx.skillTokens);
         const score = Math.min(0.6, overlap * 2.5);
         skillsEntry = { weight: CRITERIA_WEIGHTS.skills, score, reason: 'La oferta no especifica tecnologías; se comparó el texto general con tu perfil.' };
         for (const t of jobTokens) {
-          if (ctx.candidateTokens.has(t) && matchedSkills.length < 8) matchedSkills.push(t);
+          if (ctx.skillTokens.has(t) && matchedSkills.length < 8) matchedSkills.push(t);
         }
       } else {
         skillsEntry = { weight: CRITERIA_WEIGHTS.skills, score: null, reason: 'Sin información suficiente para evaluar habilidades.' };
@@ -226,6 +227,11 @@ export function analyzeCompatibilityLocal(job: Partial<JobRecord>, ctx: Candidat
         ? `El título del cargo coincide en ${hits} de ${titleTokens.size} términos con tu perfil (${Array.from(titleTokens).filter((t) => ctx.candidateTokens.has(t)).slice(0, 4).join(', ')}).`
         : 'El título del cargo no coincide con tus palabras clave ni experiencia del CV.',
     };
+  }
+
+  const affinity = roleReason(job.title || '', ctx);
+  if (affinity && (roleEntry.score ?? 0) < 0.72) {
+    roleEntry = { weight: CRITERIA_WEIGHTS.role, score: 0.72, reason: affinity };
   }
 
   // --- 4. Formación académica (10) ---
@@ -366,7 +372,7 @@ export function analyzeCompatibilityLocal(job: Partial<JobRecord>, ctx: Candidat
     const reqTechs = extractTechnologies(req);
     let met = false;
     if (reqTokens.length > 0) {
-      const hits = reqTokens.filter((t) => ctx.candidateTokens.has(t)).length;
+      const hits = reqTokens.filter((t) => ctx.skillTokens.has(t)).length;
       met = hits / reqTokens.length >= 0.5;
     }
     if (reqTechs.length > 0 && !reqTechs.every((t) => candidateHasSkill(t, ctx))) met = false;
@@ -377,7 +383,7 @@ export function analyzeCompatibilityLocal(job: Partial<JobRecord>, ctx: Candidat
   for (const req of reqs.nice) {
     const reqTokens = tokenize(req);
     const reqTechs = extractTechnologies(req);
-    let met = reqTokens.length > 0 && reqTokens.filter((t) => ctx.candidateTokens.has(t)).length / reqTokens.length >= 0.5;
+    let met = reqTokens.length > 0 && reqTokens.filter((t) => ctx.skillTokens.has(t)).length / reqTokens.length >= 0.5;
     if (reqTechs.length > 0 && !reqTechs.every((t) => candidateHasSkill(t, ctx))) met = false;
     if (met) matchedRequirements.push(req);
   }
@@ -397,19 +403,21 @@ export function analyzeCompatibilityLocal(job: Partial<JobRecord>, ctx: Candidat
     includedCount >= 6 && infoBoost >= 2 ? 'Alta' : includedCount >= 4 || infoBoost >= 1 ? 'Media' : 'Baja';
 
   return finalizeDetails({
+    review: reviewOffer(job, ctx),
     breakdown,
     matchedRequirements: uniqStrings(matchedRequirements),
     missingRequirements: uniqStrings(missingRequirements),
     matchedSkills: uniqStrings(matchedSkills, 15),
     missingSkills: uniqStrings(missingSkills, 15),
     reasons: uniqStrings(reasons, 12),
-    confidence,
+    confidence: (job.summary || '').trim().length < 100 ? 'Baja' : confidence,
     method: 'local',
     recommendationOverride: '',
   });
 }
 
 interface FinalizeInput {
+  review?: CompatibilityDetails['review'];
   breakdown: CompatibilityBreakdown;
   matchedRequirements: string[];
   missingRequirements: string[];
@@ -429,7 +437,10 @@ export function finalizeDetails(input: FinalizeInput): CompatibilityDetails {
   if (input.missingRequirements.length >= 2 && score < 60) {
     recommendation += ' Faltan requisitos declarados: ' + input.missingRequirements.slice(0, 2).map((r) => truncate(r, 70)).join('; ') + '.';
   }
+  if (input.review?.conflict) recommendation = 'Revisa la experiencia mínima antes de postular.';
+  if (input.review?.warnings.length) recommendation = 'Verifica el anuncio antes de compartir datos o realizar pagos.';
   return {
+    review: input.review,
     score,
     classification: cls.classification,
     color: cls.color,
@@ -473,6 +484,10 @@ export function compatibilityFromAI(job: Partial<JobRecord>, ctx: CandidateConte
   const breakdown = {} as CompatibilityBreakdown;
   for (const key of CRITERIA_ORDER) {
     const localEntry = local.breakdown[key];
+    if (key === 'skills') {
+      breakdown[key] = localEntry;
+      continue;
+    }
     const hasAiScore = Object.prototype.hasOwnProperty.call(ai.scores, key);
     const aiScore = hasAiScore ? validScore(ai.scores[key]) : localEntry.score;
     const rawReason = typeof ai.reasons?.[key] === 'string' ? truncate(ai.reasons![key] as string, 260) : '';
@@ -488,21 +503,22 @@ export function compatibilityFromAI(job: Partial<JobRecord>, ctx: CandidateConte
     if (breakdown[key].score !== null) reasons.push(`${CRITERIA_LABELS[key]}: ${breakdown[key].reason}`);
   }
 
-  const matchedSkills = uniqStrings([...cleanStringList(ai.matchedSkills, 15), ...local.matchedSkills], 15);
+  const matchedSkills = uniqStrings([...cleanStringList(ai.matchedSkills, 15).filter(skill => candidateHasSkill(skill, ctx)), ...local.matchedSkills], 15);
   const missingSkills = uniqStrings([...cleanStringList(ai.missingSkills, 15), ...local.missingSkills], 15);
-  const matchedRequirements = uniqStrings([...cleanStringList(ai.matchedRequirements, 12), ...local.matchedRequirements], 12);
+  const matchedRequirements = uniqStrings([...local.matchedRequirements], 12);
   const missingRequirements = uniqStrings([...cleanStringList(ai.missingRequirements, 12), ...local.missingRequirements], 12);
   const confidence: CompatibilityConfidence =
     ai.confidence === 'Alta' || ai.confidence === 'Media' || ai.confidence === 'Baja' ? ai.confidence : local.confidence;
 
   const result = finalizeDetails({
+    review: local.review,
     breakdown,
     matchedRequirements,
     missingRequirements: missingRequirements.filter((r) => !matchedRequirements.some((m) => normalizeText(m) === normalizeText(r))),
     matchedSkills,
     missingSkills: missingSkills.filter((s) => !matchedSkills.some((m) => normalizeText(m) === normalizeText(s))),
     reasons: reasons.length ? uniqStrings(reasons, 12) : local.reasons,
-    confidence,
+    confidence: (job.summary || '').trim().length < 100 ? 'Baja' : confidence,
     method: 'ai',
     recommendationOverride: typeof ai.recommendation === 'string' ? ai.recommendation : '',
   });

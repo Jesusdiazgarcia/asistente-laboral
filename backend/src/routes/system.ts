@@ -22,8 +22,10 @@ import { nowIso, safeJsonParse } from '../utils/text';
 import type { UserProfile } from '../types';
 
 const router = Router();
+let pendingRecalculation: Promise<unknown> = Promise.resolve();
+export function waitForProfileUpdates() { return pendingRecalculation; }
 
-const uploadDir = path.resolve(__dirname, '../../../uploads');
+const uploadDir = process.env.UPLOAD_DIR || path.resolve(__dirname, '../../../uploads');
 if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
 
 const PROFILE_FIELDS: Array<{ key: keyof UserProfile; max: number }> = [
@@ -106,8 +108,9 @@ router.post('/profile', asyncHandler(async (req, res) => {
   const afterHash = computeProfileHash(merged, (await getCvStatus(merged.cvPath)).hash);
   const profileChanged = beforeHash !== afterHash;
   if (profileChanged) {
-    // Recalcular compatibilidades en segundo plano (no bloquea la respuesta)
-    setTimeout(() => { recalculateCompatibility().catch((err) => console.error('[Perfil] Error recalculando compatibilidad:', redactSensitive(err))); }, 50);
+    // Serializar los cambios de perfil para que el último cálculo prevalezca.
+    pendingRecalculation = pendingRecalculation.then(() => recalculateCompatibility())
+      .catch(err => { console.error('[Perfil] Error recalculando compatibilidad:', redactSensitive(err)); });
   }
   emitEvent('profile', { changed: profileChanged });
   res.json({ status: 'ok', profileChanged });

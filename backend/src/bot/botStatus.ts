@@ -1,7 +1,7 @@
 import { getDb } from '../db';
 
 /** Estados posibles de un bot. */
-export type BotState = 'idle' | 'running' | 'done' | 'error';
+export type BotState = 'idle' | 'running' | 'done' | 'stopped' | 'error';
 
 export interface BotStatusRow {
   platform: string;

@@ -20,17 +20,23 @@ export function KanbanPage() {
   const [overCol, setOverCol] = useState<string | null>(null);
   const [moving, setMoving] = useState<number | null>(null);
   const [modalJobId, setModalJobId] = useState<number | null>(null);
+  const pages = useRef<Record<string, number>>({});
+  const request = useRef(0);
   const timerRef = useRef<number | null>(null);
 
   const load = useCallback(async (silent = false) => {
+    const current = ++request.current;
     if (!silent) setLoading(true);
     setError(null);
     try {
-      setBoard(await api.getKanban());
+      const next = await api.getKanban(pages.current);
+      if (current !== request.current) return;
+      pages.current = Object.fromEntries(next.columns.map(c => [c.key, c.page]));
+      setBoard(next);
     } catch (err) {
-      if (!silent) setError(api.getErrorText(err, 'No se pudo cargar el tablero Kanban.'));
+      if (current === request.current) setError(api.getErrorText(err, 'No se pudo cargar el tablero Kanban.'));
     } finally {
-      setLoading(false);
+      if (current === request.current) setLoading(false);
     }
   }, []);
 
@@ -147,10 +153,19 @@ export function KanbanPage() {
                   <div className="flex min-w-0 items-center gap-2">
                     <span className={cx('badge min-w-0 truncate', meta.badge)}>{meta.label}</span>
                   </div>
-                  <span className="shrink-0 rounded-full bg-surface px-2 py-0.5 text-[11px] font-bold text-muted shadow-sm">{col.jobs.length}</span>
+                  <span className="shrink-0 rounded-full bg-surface px-2 py-0.5 text-[11px] font-bold text-muted shadow-sm">{col.total}</span>
                 </div>
 
                 <div className="flex min-h-[140px] flex-1 flex-col gap-2 overflow-y-auto p-2" style={{ maxHeight: 'calc(100vh - 240px)' }}>
+                  {col.totalPages > 1 && (
+                    <div className="flex items-center justify-between gap-1 py-1 text-xs">
+                      <button type="button" className="btn-secondary p-1" disabled={col.page <= 1}
+                        onClick={() => { pages.current[col.key] = col.page - 1; load(true); }}>Anterior</button>
+                      <span>{col.page} de {col.totalPages}</span>
+                      <button type="button" className="btn-secondary p-1" disabled={col.page >= col.totalPages}
+                        onClick={() => { pages.current[col.key] = col.page + 1; load(true); }}>Siguiente</button>
+                    </div>
+                  )}
                   {col.jobs.length === 0 && (
                     <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-border p-4 text-center text-[11px] text-muted">
                       {isOver ? 'Suelta aquí la oferta' : 'Sin ofertas en esta columna'}

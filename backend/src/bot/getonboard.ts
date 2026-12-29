@@ -104,11 +104,13 @@ const scrapeGetOnBoard: ScrapeAction = async ({ keyword, db, aiInstructions, sta
         signal: AbortSignal.timeout(15000),
       });
       if (res.status === 429) {
+        stats.blocked = 'Límite de solicitudes (HTTP 429). Búsqueda detenida.';
         stats.errors++;
         await logApplicationEvent(keyword, 'GetOnBoard', 'Aviso', 'Límite de solicitudes (429); se omite el resto');
         break;
       }
       if (!res.ok) {
+        if ([401, 403].includes(res.status)) stats.blocked = `Acceso denegado (HTTP ${res.status}). Búsqueda detenida.`;
         stats.errors++;
         await logApplicationEvent(keyword, 'GetOnBoard', 'Error', `Respuesta HTTP ${res.status}`);
         break;

@@ -1,5 +1,5 @@
 /**
- * Pruebas de integración del backend sobre una COPIA TEMPORAL de la base de datos.
+ * Pruebas de integración del backend sobre bases temporales con datos ficticios.
  * No modifican la base real ni el perfil real. Usan un proveedor de IA falso local.
  */
 import test, { before, after } from 'node:test';
@@ -8,14 +8,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const backendDir = path.resolve(__dirname, '..');
-const projectRoot = path.resolve(backendDir, '..');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asistente-laboral-test-'));
 const tmpDbPath = path.join(tmpDir, 'database.sqlite');
-const realDbPath = path.join(projectRoot, 'database.sqlite');
+process.env.UPLOAD_DIR = path.join(tmpDir, 'uploads');
+process.env.GENERATED_CV_DIR = path.join(tmpDir, 'generated');
+process.env.LOCAL_DATA_DIR = path.join(tmpDir, 'data');
 
 // Variables de entorno ANTES de importar los módulos compilados (dotenv no sobrescribe)
 process.env.DATABASE_PATH = tmpDbPath;
@@ -51,7 +49,9 @@ function startMockAI() {
           try { prompt = JSON.parse(body).messages?.[0]?.content || ''; } catch { /* ignorar */ }
           const count = (prompt.match(/<oferta id=/g) || []).length || 1;
           let content;
-          if (mockMode === 'invalid') {
+          if (mockMode === 'unsupported-skill') {
+            content = JSON.stringify([{ topic: 'conocimientos', answer: 'Domino Java.' }]);
+          } else if (mockMode === 'invalid') {
             content = '[{"id":0,"approved":"si","scores":"malo"}]';
           } else {
             const items = Array.from({ length: count }, (_, i) => ({
@@ -95,7 +95,20 @@ async function api(pathname, options = {}) {
 }
 
 before(async () => {
-  if (fs.existsSync(realDbPath)) fs.copyFileSync(realDbPath, tmpDbPath);
+  // Esquema previo a las mejoras. Nunca abrir la base del usuario.
+  const { open } = await import('sqlite');
+  const sqlite3 = (await import('sqlite3')).default;
+  const old = await open({ filename: tmpDbPath, driver: sqlite3.Database });
+  await old.exec(`
+    CREATE TABLE user_profile (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
+    INSERT INTO user_profile VALUES(1, '{"firstName":"Perfil previo"}');
+    CREATE TABLE job_offers (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+      company TEXT, url TEXT NOT NULL UNIQUE, platform TEXT NOT NULL, location TEXT,
+      status TEXT DEFAULT 'Pendiente', created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      discarded_at DATETIME, summary TEXT);
+    INSERT INTO job_offers(title,url,platform,status) VALUES('Anterior','https://example.org/old','Test','Postulado');
+  `);
+  await old.close();
   await startMockAI();
   modules = {
     db: await import('../dist/db.js'),
@@ -108,6 +121,11 @@ before(async () => {
     expiry: await import('../dist/expiry.js'),
     generator: await import('../dist/cv/generator.js'),
   };
+  await modules.db.initDb(path.join(tmpDir, 'fresh.sqlite'));
+  const fresh = modules.db.getDb();
+  assert.equal((await fresh.get('SELECT COUNT(*) AS n FROM job_offers')).n, 0);
+  assert.equal(fs.existsSync(path.join(tmpDir, 'backups')), false);
+  await modules.db.closeDb();
   await modules.db.initDb(tmpDbPath);
   const app = modules.app.createApp();
   await new Promise((resolve) => {
@@ -119,6 +137,7 @@ before(async () => {
 });
 
 after(async () => {
+  await (await import('../dist/routes/system.js')).waitForProfileUpdates();
   try { await modules?.db?.closeDb(); } catch { /* ignorar */ }
   try { await new Promise((resolve) => server ? server.close(resolve) : resolve()); } catch { /* ignorar */ }
   try { await new Promise((resolve) => mockServer ? mockServer.close(resolve) : resolve()); } catch { /* ignorar */ }
@@ -141,18 +160,9 @@ test('migración compatible: respaldo local, columnas nuevas y datos existentes 
   const backupDir = path.join(tmpDir, 'backups');
   assert.ok(fs.existsSync(backupDir) && fs.readdirSync(backupDir).some((f) => f.endsWith('.sqlite')), 'debe existir respaldo local previo a migración');
 
-  if (fs.existsSync(realDbPath)) {
-    const { open } = await import('sqlite');
-    const sqlite3 = (await import('sqlite3')).default;
-    const orig = await open({ filename: realDbPath, driver: sqlite3.Database });
-    const origCount = (await orig.get('SELECT COUNT(*) AS n FROM job_offers')).n;
-    const origProfile = (await orig.get('SELECT data FROM user_profile WHERE id = 1'))?.data;
-    await orig.close();
-    const newCount = (await db.get('SELECT COUNT(*) AS n FROM job_offers')).n;
-    assert.equal(newCount, origCount, 'no se deben perder ofertas existentes');
-    const newProfile = (await db.get('SELECT data FROM user_profile WHERE id = 1'))?.data;
-    assert.equal(newProfile, origProfile, 'el perfil existente no debe modificarse');
-  }
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM job_offers')).n, 1);
+  assert.equal((await db.get('SELECT status FROM job_offers WHERE id = 1')).status, 'Postulado');
+  assert.equal((await db.get('SELECT data FROM user_profile WHERE id = 1')).data, '{"firstName":"Perfil previo"}');
 
   const indexes = (await db.all("SELECT name FROM sqlite_master WHERE type='index'")).map((i) => i.name);
   assert.ok(indexes.includes('idx_jobs_score') && indexes.includes('idx_jobs_ai_status') && indexes.includes('idx_jobs_status'));
@@ -311,7 +321,7 @@ test('filtro IA: fallo del proveedor conserva oferta con estado de reintento y e
     url: 'https://www.getonbrd.com/jobs/mock-valid-333',
     platform: 'GetOnBoard',
     location: 'Santiago',
-    summary: 'Requisitos:\n- React y Node.js\n- Experiencia de 1 año\nModalidad híbrida. Sueldo $1.000.000.',
+    summary: 'Requisitos:\n- React y Node.js\n- Experiencia de 1 año\nModalidad híbrida. Sueldo $1.000.000. Desarrollo de interfaces para el equipo comercial.',
   }], profile.aiInstructions);
   const jobValid = await db.get('SELECT * FROM job_offers WHERE id = ?', [resValid.newJobIds[0]]);
   assert.equal(jobValid.ai_status, 'Aprobada');
@@ -346,7 +356,7 @@ test('reintento de IA pendientes actualiza estados cuando el proveedor se recupe
   const pending = await db.get("SELECT COUNT(*) AS n FROM job_offers WHERE ai_status = 'Pendiente de reintento'");
   const approved = await db.get("SELECT COUNT(*) AS n FROM job_offers WHERE ai_status = 'Aprobada'");
   assert.ok(approved.n >= 1);
-  assert.ok(pending.n === 0 || result.failed >= 0);
+  assert.equal(pending.n, 0);
 });
 
 test('deduplicación avanzada entre portales agrupa con alta confianza y separa dudosas', async () => {
@@ -656,14 +666,354 @@ test('CV: validación de subida, análisis cacheado, generación personalizada A
   const pdfBytes = Buffer.from(await dl.arrayBuffer());
   assert.equal(pdfBytes.subarray(0, 5).toString('ascii'), '%PDF-');
   assert.ok(pdfBytes.length > 1000);
-  createdUploads.push(path.join(projectRoot, 'uploads', 'cv-generated', gen.data.fileName));
+  createdUploads.push(path.join(process.env.GENERATED_CV_DIR, gen.data.fileName));
 
   // El CV original no cambió
-  assert.equal(modules.candidate.computeProfileHash ? originalHashBefore : originalHashBefore, originalHashBefore);
   const statusAfter = await api('/profile/status');
   assert.equal(statusAfter.data.cv.hash, originalHashBefore, 'el CV original no debe modificarse');
 
   // Path traversal bloqueado
   const traversal = await fetch(`${baseUrl}/cv/generated/..%2F..%2Fdatabase.sqlite`);
   assert.equal(traversal.status, 404);
+});
+
+async function sampleJob(title, company, status = 'Pendiente') {
+  const db = modules.db.getDb();
+  const result = await db.run(
+    'INSERT INTO job_offers (title, company, platform, url, status, status_changed_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [title, company, 'Test', 'https://example.org/' + encodeURIComponent(company), status, new Date().toISOString()]
+  );
+  return db.get('SELECT * FROM job_offers WHERE id = ?', [result.lastID]);
+}
+
+test('las búsquedas y JavaScript no acreditan Java, tampoco al combinar datos de IA', async () => {
+  const profile = { keywords: 'Java', skills: 'Excel, JavaScript' };
+  const ctx = await modules.candidate.buildCandidateContext(profile);
+  const job = await sampleJob('Java', 'Tecnología');
+  assert.equal(modules.candidate.candidateHasSkill('Java', ctx), false);
+  assert.equal(modules.candidate.candidateHasSkill('Excel', ctx), true);
+  const details = modules.compatibility.compatibilityFromAI(job, ctx, {
+    scores: { skills: 1 }, matchedSkills: ['Java'], matchedRequirements: ['Java'],
+  });
+  assert.ok(!details.matchedSkills.includes('Java'));
+  assert.equal(details.breakdown.skills.score, 0);
+  assert.equal(details.confidence, 'Baja');
+  const res = await api('/jobs/' + job.id + '/assistant', {
+    method: 'POST', body: JSON.stringify({ profile, topics: ['conocimientos'] }),
+  });
+  assert.equal(res.status, 200);
+  assert.doesNotMatch(res.data.answers[0].answer, /\bJava\b/);
+  assert.match(res.data.answers[0].answer, /Excel/);
+});
+
+test('una evaluación tardía no revierte ni descarta una postulación manual', async () => {
+  const db = modules.db.getDb();
+  const job = await sampleJob('Prueba', 'Estado manual');
+  const ctx = await modules.candidate.buildCandidateContext({ skills: 'Excel' });
+  const details = modules.compatibility.analyzeCompatibilityLocal(job, ctx);
+  const change = await api('/jobs/' + job.id, { method: 'PATCH', body: JSON.stringify({ status: 'Postulado' }) });
+  assert.equal(change.status, 200);
+  for (const approved of [true, false]) {
+    await modules.aiFilter.applyJobAIOutcome(db, job, { approved, details, attempted: true, status: approved ? 'Aprobada' : 'Descartada' });
+    const saved = await db.get('SELECT status, status_changed_at FROM job_offers WHERE id = ?', job.id);
+    assert.equal(saved.status, 'Postulado');
+    assert.equal(saved.status_changed_at, change.data.job.status_changed_at);
+  }
+  assert.equal((await db.get('SELECT COUNT(*) AS n FROM job_status_history WHERE job_id = ?', job.id)).n, 1);
+  const pending = await sampleJob('Prueba', 'Estado pendiente');
+  assert.equal(await modules.aiFilter.applyJobAIOutcome(db, pending, { approved: false, details, attempted: true, status: 'Descartada' }), true);
+});
+
+test('preguntas libres separan empresa, perfil y contexto sin perder la reutilización', async () => {
+  const a = await sampleJob('Analista', 'Empresa Uno');
+  const b = await sampleJob('Analista', 'Empresa Dos');
+  const ask = async (job, availability, jobContext = '') => {
+    const res = await api('/ai/answers', { method: 'POST', body: JSON.stringify({
+      jobId: job.id, jobContext, profile: { availability }, questions: '¿Por qué te interesa el cargo?\n¿Cuál es tu disponibilidad?',
+    }) });
+    assert.equal(res.status, 200);
+    return res.data.answers;
+  };
+  assert.match((await ask(a, 'Hoy'))[0].answer, /Empresa Uno/);
+  assert.equal((await ask(a, 'Hoy'))[0].reused, true);
+  const second = await ask(b, 'Hoy');
+  assert.equal(second[0].reused, false);
+  assert.match(second[0].answer, /Empresa Dos/);
+  assert.match((await ask(b, 'Mañana'))[1].answer, /Mañana/);
+  assert.equal((await ask(b, 'Mañana', 'Otro cargo'))[0].reused, false);
+});
+
+test('al reiniciar solo se recuperan los análisis interrumpidos y se respeta el límite', async () => {
+  const db = modules.db.getDb();
+  const a = await sampleJob('Uno', 'Interrumpida');
+  const b = await sampleJob('Dos', 'Agotada');
+  await db.run("UPDATE job_offers SET ai_status = 'En análisis', ai_attempts = CASE WHEN id = ? THEN 3 ELSE 1 END WHERE id IN (?, ?)", b.id, a.id, b.id);
+  assert.equal(await modules.aiFilter.recoverInterruptedAIJobs(), 2);
+  assert.equal(await modules.aiFilter.recoverInterruptedAIJobs(), 0);
+  assert.equal((await db.get('SELECT ai_status FROM job_offers WHERE id = ?', a.id)).ai_status, 'Pendiente de reintento');
+  assert.equal((await db.get('SELECT ai_status FROM job_offers WHERE id = ?', b.id)).ai_status, 'Error temporal');
+});
+
+test('el promedio excluye datos ausentes y las activas excluyen descartadas y vencidas', async () => {
+  const db = modules.db.getDb();
+  await (await import('../dist/routes/system.js')).waitForProfileUpdates();
+  const { getDashboardStats } = await import('../dist/stats.js');
+  await db.run("UPDATE job_offers SET compatibility_score = NULL, availability_status = 'Vencida'");
+  const a = await sampleJob('Activa', 'Activa');
+  await sampleJob('Descartada', 'Descartada', 'Descartado');
+  await sampleJob('Sin evaluar', 'Sin evaluar');
+  await db.run('UPDATE job_offers SET compatibility_score = 90 WHERE id = ?', a.id);
+  const { kpis, charts } = await getDashboardStats('all');
+  assert.ok(charts.byCompatibilityLevel.find(b => b.label === 'Sin evaluar').count >= 2);
+  assert.equal(kpis.totalActive, 2);
+  assert.equal(kpis.averageCompatibility, 90);
+});
+
+test('los errores del portal quedan en el historial, estado y aviso del bot', async () => {
+  const db = modules.db.getDb();
+  const { runBot } = await import('../dist/bot/botRunner.js');
+  await runBot('GetOnBoard', async ({ stats }) => { stats.errors++; }, { needsBrowser: false });
+  const run = await db.get("SELECT * FROM bot_runs WHERE platform = 'GetOnBoard' ORDER BY id DESC LIMIT 1");
+  assert.equal(run.status, 'error');
+  assert.ok(run.errors > 0);
+  assert.equal((await db.get("SELECT status FROM bot_status WHERE platform = 'GetOnBoard'")).status, 'error');
+  assert.ok(await db.get("SELECT id FROM notifications WHERE type = 'bot_error'"));
+});
+
+test('5001 ofertas se paginan completas y una entrevista antigua sigue visible', async () => {
+  const db = modules.db.getDb();
+  await db.exec(`WITH RECURSIVE cnt(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM cnt WHERE n<5001)
+    INSERT INTO job_offers(title,company,url,platform,status,created_at,compatibility_score)
+    SELECT 'Cargo '||n,'Volumen','https://example.org/lote/'||n,'Volumen',
+      CASE WHEN n=1 THEN 'Entrevista' ELSE 'Pendiente' END, datetime('2020-01-01','+'||n||' seconds'),
+      CASE WHEN n=1 THEN 100 ELSE 10 END FROM cnt`);
+  const last = await api('/jobs?platform=Volumen&limit=100&page=51&sort=date');
+  assert.equal(last.data.total, 5001);
+  assert.equal(last.data.jobs.length, 1);
+  assert.equal(last.data.jobs[0].title, 'Cargo 1');
+  for (const sort of ['compatibility', 'relevance']) {
+    const first = await api('/jobs?platform=Volumen&limit=1&sort=' + sort);
+    assert.equal(first.data.jobs[0].title, 'Cargo 1');
+  }
+  const board = await api('/kanban?Pendiente=3');
+  assert.ok(board.data.columns.find(c => c.key === 'Entrevista').jobs.some(j => j.title === 'Cargo 1'));
+  const column = board.data.columns.find(c => c.key === 'Pendiente');
+  assert.equal(column.page, 3);
+  assert.ok(column.total >= 5000);
+  assert.equal(column.jobs.length, 40);
+});
+
+test('el asistente rechaza una competencia inventada por el proveedor simulado', async () => {
+  const job = await sampleJob('Desarrollo', 'Sin respaldo');
+  process.env.AI_PROVIDER = 'openai';
+  process.env.AI_BASE_URL = `http://127.0.0.1:${mockPort}/v1`;
+  process.env.AI_API_KEY = 'test-key';
+  process.env.AI_MODEL = 'mock-skills';
+  mockMode = 'unsupported-skill';
+  const result = await api('/jobs/' + job.id + '/assistant', {
+    method: 'POST', body: JSON.stringify({ profile: { skills: 'Excel', keywords: 'Java' }, topics: ['conocimientos'] }),
+  });
+  assert.equal(result.data.method, 'local');
+  assert.match(result.data.warning, /sin respaldo/);
+  assert.doesNotMatch(result.data.answers[0].answer, /Java/);
+  assert.match(result.data.answers[0].answer, /Excel/);
+});
+
+test('un bloqueo HTTP se informa una sola vez y detiene la búsqueda sin reintentos', async () => {
+  const { safeGoto, PortalResponseError } = await import('../dist/bot/scraperUtils.js');
+  for (const code of [403,429]) {
+    let calls = 0;
+    const page = {goto: async () => { calls++; return { status: () => code }; }};
+    await assert.rejects(safeGoto(page, 'https://example.org'), e => e instanceof PortalResponseError && e.message.includes(String(code)));
+    assert.equal(calls, 1);
+  }
+});
+
+test('cargos relacionados amplían la búsqueda y conservan la ubicación sin acreditar habilidades', async () => {
+  const { relatedSearches, roleReason } = await import('../dist/opportunities.js');
+  const ctx = await modules.candidate.buildCandidateContext({keywords:'ventas', skills:'Excel'});
+  assert.ok(roleReason('Ejecutivo comercial', ctx));
+  assert.equal(modules.candidate.candidateHasSkill('Ventas',ctx),false);
+  assert.deepEqual(relatedSearches(['ventas Santiago']), ['vendedor santiago']);
+  const db = modules.db.getDb();
+  const j = await sampleJob('Ejecutivo comercial','Comercio');
+  await db.run("UPDATE job_offers SET search_norm = 'ejecutivo comercial concepcion' WHERE id = ?", j.id);
+  const search = await api('/jobs?q=' + encodeURIComponent('ventas Concepción'));
+  assert.equal(search.status, 200);
+  assert.ok(search.data.jobs.some(row => row.id === j.id));
+  assert.equal((await api('/jobs?q=ventas%20Antofagasta')).data.total, 0);
+  assert.equal(modules.candidate.inferYearsFromCv('Estudios 2018-2024'), null);
+});
+
+test('separa requisitos obligatorios, deseables y alertas sin afirmar fraude', async () => {
+  const { reviewOffer, opportunity } = await import('../dist/opportunities.js');
+  const ctx = await modules.candidate.buildCandidateContext({yearsExperience:'1',skills:'Excel'});
+  const review = reviewOffer({summary:'Excluyente: 3 años de experiencia.\nSQL obligatorio.\nPagar por el uniforme. Envía tu clave única.'},ctx);
+  assert.equal(review.conflict,true);
+  assert.equal(review.warnings.length,2);
+  assert.ok(review.checks.some(s=>s.includes('SQL')));
+  const normal = reviewOffer({summary:'SQL deseable, no excluyente. No cobramos por postular. Se paga sueldo mensual.'},ctx);
+  assert.deepEqual(normal,{warnings:[],checks:[],conflict:false});
+  const job = { compatibility_score:90, created_at:new Date().toISOString() };
+  assert.ok(opportunity(job, {review}, 0).priority < opportunity(job, {review:normal}, 0).priority);
+  assert.equal(opportunity(job, null, 0).pay,0);
+});
+
+test('la prioridad ordena antes de paginar y el detalle señala posibles republicaciones', async () => {
+  const db = modules.db.getDb();
+  const first = await sampleJob('Ventas','Mercado Uno');
+  const second = await sampleJob('Ventas','Mercado Dos');
+  await db.run("UPDATE job_offers SET company='Mercado Uno', platform='Nuevo', compatibility_score=90, location='Santiago', published_at=datetime('now','-10 days') WHERE id IN (?,?)",first.id,second.id);
+  await db.run("UPDATE job_offers SET published_at=datetime('now') WHERE id=?",second.id);
+  const list = await api('/jobs?platform=Nuevo&sort=priority&limit=1');
+  assert.equal(list.data.total,2);
+  assert.equal(list.data.jobs[0].id,second.id);
+  assert.equal((await api('/jobs/'+second.id)).data.job.previousPosting.id,first.id);
+});
+
+test('estadísticas de portales, mediana local de sueldos y franjas de búsqueda', async () => {
+  const db = modules.db.getDb();
+  for(let i=0;i<15;i++){
+    const j = await sampleJob('Cajera','Local '+i, i===0?'Entrevista':'Pendiente');
+    const day = new Date(Date.now()-(i+1)*86400000);
+    day.setUTCHours(17,15,0,0);
+    await db.run("UPDATE job_offers SET platform='PruebaSueldos', salary_min=?, published_at=? WHERE id=?",600000+i*1000,day.toISOString(),j.id);
+  }
+  const {charts} = (await api('/stats?range=all')).data;
+  assert.equal(charts.salaryReferences.find(r=>r.role==='cajero').median,607000);
+  assert.equal(charts.portalResults.find(p=>p.platform==='PruebaSueldos').interviews,1);
+  assert.ok(charts.peak.count>=15);
+});
+
+test('los CV automáticos se reutilizan y excluyen alertas y postulaciones anteriores', async () => {
+  const db = modules.db.getDb();
+  const ctx = await modules.candidate.buildCandidateContext();
+  const good = await sampleJob('Analista SQL','Preparación');
+  const risky = await sampleJob('Analista SQL','Revisión');
+  await db.run('UPDATE job_offers SET compatibility_score = 0');
+  for (const j of [good,risky]) {
+    const review = {warnings:j===risky?['cobro']:[],checks:[],conflict:false};
+    await db.run('UPDATE job_offers SET summary = ?, compatibility_score = 95, compatibility_details = ?, compatibility_profile_hash=?, compatibility_cv_hash=? WHERE id=?', 'Análisis de datos con SQL y elaboración de informes para el área comercial. El equipo trabaja con reportes semanales.', JSON.stringify({review}),ctx.profileHash,ctx.cvHash,j.id);
+  }
+  const prepare = async()=> (await api('/cv/shortlist',{method:'POST'})).data;
+  const first = await prepare();
+  assert.deepEqual(first.map(j=>j.id),[good.id]);
+  assert.deepEqual(await prepare(), first);
+  await db.run("UPDATE job_offers SET status='Postulado' WHERE id=?",good.id);
+  assert.deepEqual(await prepare(),[]);
+});
+
+test('al volver a encontrar una URL mejora el resumen sin cambiar la postulación', async () => {
+  const db = modules.db.getDb();
+  const job = await sampleJob('Bodeguero', 'Almacenes', 'Postulado');
+  const summary = 'Buscamos apoyo en inventario, recepción y despacho en nuestra bodega de Santiago. Requisito excluyente: licencia clase D.';
+  const result = await modules.jobStorage.saveJobOffersBatch(db, [{...job,summary}], '');
+  assert.equal(result.saved,0);
+  assert.equal(result.duplicates,1);
+  const saved = await db.get('SELECT * FROM job_offers WHERE id=?', job.id);
+  assert.equal(saved.status,'Postulado');
+  assert.equal(saved.summary,summary);
+  assert.ok(JSON.parse(saved.compatibility_details).review.checks.length > 0);
+});
+
+test('un enlace antiguo de Trabajando no causa un vencimiento falso y se sustituye al encontrar el aviso', async () => {
+  const db = modules.db.getDb();
+  const job = await sampleJob('Cajero','Local histórico','Postulado');
+  job.url = 'https://www.trabajando.cl/empleos/ofertas/12345';
+  await db.run("UPDATE job_offers SET url=?, platform='Trabajando' WHERE id=?",job.url,job.id);
+  assert.equal((await modules.expiry.checkJobAvailability(job)).status, 'No verificable');
+  const url = 'https://www.trabajando.cl/trabajo-empleo/cajero/trabajo/12345-cajero';
+  await modules.jobStorage.saveJobOffersBatch(db,[{...job,url,platform:'Trabajando',source_job_id:'12345'}],'');
+  const saved = await db.get('SELECT * FROM job_offers WHERE id=?',job.id);
+  assert.equal(saved.url,url);
+  assert.equal(saved.status,'Postulado');
+});
+
+const indeedUrl = 'https://cl.indeed.com/rc/clk?jk=11223344556677ab';
+const computrabajoUrl = 'https://cl.computrabajo.com/ofertas-de-trabajo/oferta-de-trabajo-auxiliar-123456789ABCDEF0123456789ABCDEF0';
+
+test('la importacion exige vigencia, dominio e identificador y agrupa enlaces alternativos', async () => {
+  const {preparePortalBatch} = await import('../dist/importPortals.js');
+  const item = {title:'Auxiliar', active:true, url:indeedUrl};
+  const batch = preparePortalBatch([
+    item, {...item,url:'https://www.indeed.com/jobs?vjk=11223344556677AB',description:'<p>Detalle</p>'},
+    {...item,url:computrabajoUrl}, {...item,active:undefined},
+    {...item,url:indeedUrl.replace('.com/', '.com.example.org/')},
+    {...item,url:computrabajoUrl.slice(0,-1)}, {...item,expires_at:'2001-01-01'},
+    {...item,platform:'Computrabajo'}
+  ]);
+  assert.equal(batch.jobs.length,2);
+  assert.equal(batch.jobs[0].summary,'Detalle');
+  assert.equal(batch.jobs[0].url,'https://cl.indeed.com/viewjob?jk=11223344556677ab');
+  assert.equal(batch.rejected.length,5);
+});
+
+test('reimportar Indeed y Computrabajo conserva postulaciones y no llama a la IA externa', async () => {
+  const {importPortalBatch} = await import('../dist/importPortals.js');
+  const db = modules.db.getDb();
+  const before = mockRequests;
+  const items = [
+    {url:indeedUrl,title:'Operador de grua portuaria',company:'Puerto Norte',active:true},
+    {url:computrabajoUrl,title:'Auxiliar veterinario',company:'Clinica Canina',active:true}
+  ];
+  const first = await importPortalBatch(items);
+  assert.equal(first.saved,2);
+  await db.run("UPDATE job_offers SET url=?, source_job_id=NULL WHERE id=?",indeedUrl,first.newJobIds[0]);
+  for (const id of first.newJobIds) await db.run("UPDATE job_offers SET status='Postulado' WHERE id=?",id);
+  items[1].url = computrabajoUrl.replace('auxiliar','asistente');
+  const second = await importPortalBatch(items.map(item => ({...item,location:'Santiago',description:'Jornada completa con disponibilidad para turnos rotativos durante la semana.'})));
+  assert.equal(second.saved,0);
+  assert.equal(second.duplicates,2);
+  for (const id of first.newJobIds) {
+    const row = await db.get('SELECT * FROM job_offers WHERE id=?',id);
+    assert.equal(row.status,'Postulado');
+    assert.equal(row.ai_status,'Evaluada localmente');
+    assert.ok(row.compatibility_details);
+    assert.equal(row.location,'Santiago');
+  }
+  assert.equal(mockRequests,before);
+});
+
+test('Indeed Job Search conserva el enlace corto y descarta dominios ajenos', async () => {
+  const { preparePortalBatch } = await import('../dist/importPortals.js');
+  const item = {url:'https://to.indeed.com/abc123456789',title:'Ventas',active:true};
+  const batch = preparePortalBatch([item,{...item,url:item.url.replace('.com/', '.com.example.org/')}]);
+  assert.equal(batch.jobs[0].url,item.url);
+  assert.equal(batch.rejected.length,1);
+});
+
+test('avisos de distintas sucursales o jornadas del mismo portal se mantienen separados', async () => {
+  const {evaluateDuplicatePair} = await import('../dist/dedupe.js');
+  for (const platform of ['Indeed','Computrabajo']) {
+    const a = {platform,source_job_id:'a',title:'Ventas 20 horas',company:'Sucursal',location:'Chillán',summary:'Atencion comercial en tienda de calzado deportivo y accesorios'.repeat(5)};
+    const b = {...a,source_job_id:'b'};
+    assert.equal(evaluateDuplicatePair(a,{...b,location:'Valparaíso'}).highConfidence,false);
+    assert.equal(evaluateDuplicatePair(a,{...b,title:'Ventas 30 horas'}).highConfidence,false);
+    assert.equal(evaluateDuplicatePair(a,a).highConfidence,true);
+  }
+});
+
+test('SerpApi consulta Chile una vez y cuenta enlaces distintos incluso en opciones secundarias', async () => {
+  const {probeSerpApi} = await import('../dist/probeSerpApi.js');
+  let count = 0;
+  const result = await probeSerpApi('test', async url => {
+    count++;
+    assert.equal(url.searchParams.get('gl'),'cl');
+    assert.equal(url.searchParams.get('engine'),'google_jobs');
+    assert.equal(url.searchParams.get('hl'),'es');
+    return Response.json({ jobs_results: [
+      {via:'Otro',apply_options:[{link:'https://example.org'}, {link:indeedUrl}, {link:computrabajoUrl}]},
+      {apply_options:[{link:indeedUrl + '&utm_source=test'}]},
+      {via:'Indeed'}
+    ] });
+  });
+  assert.equal(count,1);
+  assert.deepEqual(result,{results:3,matchedJobs:2,uniqueLinks:{Indeed:1,Computrabajo:1}});
+});
+
+test('SerpApi distingue errores de cero resultados sin exponer la clave', async () => {
+  const {probeSerpApi} = await import('../dist/probeSerpApi.js');
+  await assert.rejects(probeSerpApi(''),/Falta SERPAPI_KEY/);
+  await assert.rejects(probeSerpApi('privada',async () => new Response('',{status:401})),/^Error: SerpApi respondió HTTP 401$/);
+  await assert.rejects(probeSerpApi('privada',async () => Response.json({error:'privada'})),/no devolvió una lista/);
 });

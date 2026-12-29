@@ -1,3 +1,4 @@
+import { PracticePanel } from './PracticePanel';
 import { useCallback, useEffect, useState } from 'react';
 import type { JobDetailResponse } from '../types';
 import * as api from '../services/api';
@@ -15,7 +16,7 @@ interface JobDetailModalProps {
   onChanged?: () => void;
 }
 
-type Tab = 'detalle' | 'asistente' | 'cv';
+type Tab = 'detalle' | 'asistente' | 'cv' | 'entrevista';
 
 const CRITERIA_LABELS: Record<string, string> = {
   skills: 'Habilidades',
@@ -167,6 +168,7 @@ export function JobDetailModal({ jobId, onClose, onChanged }: JobDetailModalProp
               ['detalle', 'Detalle', 'eye'],
               ['asistente', 'Asistente', 'sparkles'],
               ['cv', 'CV personalizado', 'file'],
+              ['entrevista', 'Entrevista', 'sparkles'],
             ] as Array<[Tab, string, 'eye' | 'sparkles' | 'file']>).map(([key, label, icon]) => (
               <button
                 key={key}
@@ -201,6 +203,23 @@ export function JobDetailModal({ jobId, onClose, onChanged }: JobDetailModalProp
 
           {job && tab === 'detalle' && (
             <div className="space-y-5">
+              {comp?.review && (comp.review.warnings.length > 0 || comp.review.checks.length > 0) && (
+                <section className="space-y-2 rounded-xl border border-amber-400/60 bg-amber-500/5 p-4 text-sm">
+                  <h3 className="font-semibold">Antes de postular</h3>
+                  {comp.review.warnings.map(w => <p key={w} className="font-semibold text-amber-800 dark:text-amber-300">{w}</p>)}
+                  {comp.review.checks.length > 0 && <p>Requisitos obligatorios por confirmar</p>}
+                  <ul className="list-disc space-y-1 pl-5">{comp.review.checks.map(c => <li key={c}>{c}</li>)}</ul>
+                  <p className="text-xs text-muted">Son indicios del texto. Verifica la publicación original. Esta revisión no descarta la oferta.</p>
+                </section>
+              )}
+              {(job.summary || '').trim().length < 100 && <p className="rounded-lg bg-surface2 p-3 text-xs">
+                Evaluación preliminar. La descripción es demasiado breve para comprobar todos los requisitos. Revisa el anuncio original.
+              </p>}
+              {job.previousPosting && <p className="text-sm text-muted">Posible republicación. El mismo portal publicó un cargo con igual título, empresa y ubicación el {formatDateTime(job.previousPosting.published_at)}.</p>}
+              {job.opportunity && <div className="rounded-xl bg-surface2 p-3 text-xs leading-relaxed">
+                <p className="font-semibold">Prioridad de postulación · {job.opportunity.priority} puntos</p>
+                Compatibilidad {comp?.score ?? 'sin evaluar'} · Recencia +{job.opportunity.fresh} · Sueldo {job.opportunity.pay} · Preferencias {job.preference_adjustment} · Alertas −{job.opportunity.caution}
+              </div>}
               {(job.availability_status === 'Vencida' || job.availability_status === 'Posiblemente vencida') && (
                 <div className={cx(
                   'flex items-start gap-2 rounded-xl border px-4 py-3 text-sm',
@@ -507,9 +526,10 @@ export function JobDetailModal({ jobId, onClose, onChanged }: JobDetailModalProp
           )}
 
           {job && tab === 'asistente' && (
-            <AssistantPanel jobId={job.id} initialHistory={detail?.answersHistory || []} />
+            <AssistantPanel key={job.id} jobId={job.id} initialHistory={detail?.answersHistory || []} />
           )}
 
+          {job && tab === 'entrevista' && <PracticePanel key={job.id} job={job} />}
           {job && tab === 'cv' && (
             <TailoredCvPanel jobId={job.id} cvAvailable={cvAvailable} />
           )}

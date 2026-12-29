@@ -8,7 +8,7 @@ import { extractKeywords, extractTechnologies, jobTechnologies } from '../bot/jo
 import { normalizeText, tokenize } from '../utils/text';
 import { safeFileName } from '../utils/security';
 
-const GENERATED_DIR = path.join(__dirname, '../../uploads/cv-generated');
+const GENERATED_DIR = process.env.GENERATED_CV_DIR || path.join(__dirname, '../../uploads/cv-generated');
 const MAX_AGE_DAYS = 30;
 
 /** Asegura la carpeta de CV generados (nunca se toca el CV original). */

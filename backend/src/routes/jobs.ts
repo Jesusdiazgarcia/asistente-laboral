@@ -1,3 +1,4 @@
+import { opportunity, searchGroups } from '../opportunities';
 import { Router } from 'express';
 import { getDb } from '../db';
 import { asyncHandler, HttpError, intParam, listParam, parseId, escapeLike } from './http';
@@ -7,7 +8,7 @@ import { jobTechnologies } from '../bot/jobParser';
 import { getApplicationHistory } from '../assistant';
 import { emitEvent } from '../events';
 import { cleanString } from '../utils/security';
-import { normalizeText, nowIso, safeJsonParse, toMs } from '../utils/text';
+import { normalizeText, nowIso, safeJsonParse } from '../utils/text';
 
 const router = Router();
 
@@ -25,6 +26,7 @@ interface EnrichedJob extends Record<string, any> {
   technologies: string[];
   requirements_must: string[];
   requirements_nice: string[];
+  previousPosting?: { id: number; published_at: string };
   preference_adjustment: number;
   preference_reasons: string[];
 }
@@ -44,39 +46,45 @@ function enrichJob(row: any, prefs: LearnedPreferences): EnrichedJob {
     technologies: jobTechnologies(row),
     requirements_must: safeJsonParse<string[]>(row.requirements_must, []),
     requirements_nice: safeJsonParse<string[]>(row.requirements_nice, []),
+    opportunity: opportunity(row, details, boost.boost),
     preference_adjustment: boost.boost,
     preference_reasons: boost.reasons,
   } as EnrichedJob;
 }
 
-function sortJobs(jobs: EnrichedJob[], sort: string): EnrichedJob[] {
-  const score = (j: EnrichedJob) => (typeof j.compatibility?.score === 'number' ? j.compatibility!.score : -1);
-  const created = (j: EnrichedJob) => toMs(j.created_at) || 0;
-  const salary = (j: EnrichedJob) => Number(j.salary_max ?? j.salary_min ?? -1);
-  const published = (j: EnrichedJob) => toMs(j.published_at) || 0;
-  const sorted = [...jobs];
-  switch (sort) {
-    case 'compatibility':
-      sorted.sort((a, b) => score(b) - score(a) || created(b) - created(a));
-      break;
-    case 'date':
-      sorted.sort((a, b) => created(b) - created(a));
-      break;
-    case 'salary':
-      sorted.sort((a, b) => salary(b) - salary(a) || score(b) - score(a));
-      break;
-    case 'published':
-      sorted.sort((a, b) => published(b) - published(a) || created(b) - created(a));
-      break;
-    case 'relevance':
-    default:
-      sorted.sort((a, b) => {
-        const ra = (score(a) < 0 ? 0 : score(a)) + a.preference_adjustment;
-        const rb = (score(b) < 0 ? 0 : score(b)) + b.preference_adjustment;
-        return rb - ra || created(b) - created(a);
-      });
+// El orden se resuelve antes de paginar. Solo la relevancia personalizada
+// necesita comparar en memoria los atributos que usa el aprendizaje local.
+async function jobPage(whereSql: string, params: any[], page: number, limit: number, sort: string, prefs: LearnedPreferences) {
+  const db = getDb();
+  const { total } = await db.get(`SELECT COUNT(*) AS total FROM job_offers ${whereSql}`, params);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const safePage = Math.min(page, totalPages);
+  const offset = (safePage - 1) * limit;
+  let rows: any[];
+  if (sort === 'priority' || (sort === 'relevance' && prefs.events >= 3)) {
+    const candidates = await db.all(
+      `SELECT id, company, title, salary_min, salary_max, location, modality, technologies,
+              CASE WHEN technologies IS NULL THEN summary END AS summary, compatibility_score, published_at, created_at,
+              CASE WHEN ? = 'priority' THEN compatibility_details END AS compatibility_details
+       FROM job_offers ${whereSql} ORDER BY julianday(created_at) DESC, id DESC`, [sort, ...params]);
+    const now = Date.now();
+    const ids = candidates.map((j: JobRecord) => {
+      const boost = computePreferenceBoost(j, prefs).boost;
+      const rank = sort === 'priority'
+        ? opportunity(j, safeJsonParse<CompatibilityDetails | null>(j.compatibility_details, null), boost, now).priority
+        : (j.compatibility_score ?? 0) + boost;
+      return { id: j.id, rank };
+    }).sort((x, y) => y.rank - x.rank).slice(offset, offset + limit).map(j => j.id);
+    rows = ids.length ? await db.all(`SELECT * FROM job_offers WHERE id IN (${ids.map(() => '?').join(',')})`, ids) : [];
+    rows.sort((x, y) => ids.indexOf(x.id) - ids.indexOf(y.id));
+  } else {
+    const order = sort === 'salary' ? 'COALESCE(salary_max, salary_min) DESC, compatibility_score DESC, '
+      : sort === 'published' ? 'julianday(published_at) DESC, '
+      : sort === 'date' ? '' : sort === 'compatibility' ? 'compatibility_score DESC, ' : 'COALESCE(compatibility_score, 0) DESC, ';
+    rows = await db.all(`SELECT * FROM job_offers ${whereSql}
+      ORDER BY ${order}julianday(created_at) DESC, id DESC LIMIT ? OFFSET ?`, [...params, limit, offset]);
   }
-  return sorted;
+  return { jobs: rows.map(row => enrichJob(row, prefs)), total, page: safePage, currentPage: safePage, totalPages, pageSize: limit, sort };
 }
 
 /**
@@ -88,7 +96,7 @@ router.get('/jobs', asyncHandler(async (req, res) => {
   const q = req.query as Record<string, any>;
   const page = intParam(q.page, 1, 1, 100000);
   const limit = intParam(q.limit, 20, 1, 100);
-  const sort = ['relevance', 'compatibility', 'date', 'salary', 'published'].includes(String(q.sort)) ? String(q.sort) : 'relevance';
+  const sort = ['priority', 'relevance', 'compatibility', 'date', 'salary', 'published'].includes(String(q.sort)) ? String(q.sort) : 'relevance';
 
   const where: string[] = [];
   const params: any[] = [];
@@ -122,9 +130,9 @@ router.get('/jobs', asyncHandler(async (req, res) => {
   // Búsqueda por palabras clave tolerante a tildes/mayúsculas (todos los términos deben aparecer)
   const search = normalizeText(cleanString(q.q, 120));
   if (search) {
-    for (const token of search.split(' ').filter((t) => t.length >= 2).slice(0, 6)) {
-      where.push("COALESCE(search_norm, '') LIKE ? ESCAPE '\\'");
-      params.push(`%${escapeLike(token)}%`);
+    for (const alternatives of searchGroups(search)) {
+      where.push('(' + alternatives.map(() => "COALESCE(search_norm, '') LIKE ? ESCAPE '\\'").join(' OR ') + ')');
+      params.push(...alternatives.map(token => '%' + escapeLike(token) + '%'));
     }
   }
   const company = cleanString(q.company, 100);
@@ -230,23 +238,7 @@ router.get('/jobs', asyncHandler(async (req, res) => {
   }
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const rows = await db.all(`SELECT * FROM job_offers ${whereSql} ORDER BY created_at DESC LIMIT 5000`, params);
-  const prefs = await getPreferences();
-  const enriched = rows.map((row: any) => enrichJob(row, prefs));
-  const sorted = sortJobs(enriched, sort);
-  const total = sorted.length;
-  const totalPages = Math.max(1, Math.ceil(total / limit));
-  const safePage = Math.min(page, totalPages);
-  const start = (safePage - 1) * limit;
-  res.json({
-    jobs: sorted.slice(start, start + limit),
-    total,
-    page: safePage,
-    currentPage: safePage,
-    totalPages,
-    pageSize: limit,
-    sort,
-  });
+  res.json(await jobPage(whereSql, params, page, limit, sort, await getPreferences()));
 }));
 
 /** GET /api/jobs/:id — detalle completo, grupo de duplicados e historial. */
@@ -272,6 +264,16 @@ router.get('/jobs/:id', asyncHandler(async (req, res) => {
     'SELECT id, from_status, to_status, note, created_at FROM job_status_history WHERE job_id = ? ORDER BY id DESC LIMIT 50',
     [id]
   );
+  // Solo sugerir republicación con dos fechas distintas y datos del mismo portal.
+  if (row.company && !/oculta|confidencial|no informada|empresa en get on board/i.test(row.company) && row.published_at) {
+    const previous = await db.get(
+      `SELECT id, published_at FROM job_offers
+       WHERE company = ? COLLATE NOCASE AND title = ? COLLATE NOCASE AND platform = ?
+         AND location IS ? AND url <> ? AND julianday(?) - julianday(published_at) BETWEEN 3 AND 90
+       ORDER BY julianday(published_at) DESC LIMIT 1`,
+      [row.company, row.title, row.platform, row.location, row.url, row.published_at]);
+    if (previous) job.previousPosting = previous;
+  }
   const answersHistory = await getApplicationHistory(id);
   res.json({ job, group, history, answersHistory });
 }));
@@ -416,47 +418,25 @@ router.get('/jobs/:id/history', asyncHandler(async (req, res) => {
 }));
 
 /** GET /api/kanban — ofertas agrupadas en las 9 columnas del tablero. */
-router.get('/kanban', asyncHandler(async (_req, res) => {
+router.get('/kanban', asyncHandler(async (req, res) => {
   const db = getDb();
-  const rows = await db.all(
-    `SELECT * FROM job_offers
-     WHERE COALESCE(is_duplicate, 0) = 0
-       AND status != 'Descartado'
-       AND COALESCE(availability_status, 'Activa') != 'Vencida'
-     ORDER BY created_at DESC LIMIT 1500`
-  );
   const prefs = await getPreferences();
-  const enriched = rows.map((r: any) => enrichJob(r, prefs));
-  const sorted = sortJobs(enriched, 'relevance');
-  const columnDefs: Array<{ key: string; label: string }> = [
-    'Pendiente', 'Guardada', 'PorPostular', 'Postulado', 'EnProceso', 'Entrevista', 'OfertaRecibida', 'Rechazada', 'Finalizada',
-  ].map((key) => ({ key, label: JOB_STATUS_LABELS[key] || key }));
-  const columns = columnDefs.map((col) => ({
-    ...col,
-    jobs: sorted
-      .filter((j) => (j.status || 'Pendiente') === col.key)
-      .slice(0, 80)
-      .map((j) => ({
-        id: j.id,
-        title: j.title,
-        company: j.company,
-        platform: j.platform,
-        compatibility_score: j.compatibility?.score ?? null,
-        compatibility_class: j.compatibility?.classification ?? null,
-        location: j.location,
-        modality: j.modality,
-        salary_text: j.salary_text,
-        published_at: j.published_at,
-        created_at: j.created_at,
-        status: j.status,
-        status_changed_at: j.status_changed_at || j.created_at,
-        is_favorite: j.is_favorite,
-        ai_status: j.ai_status,
-        interview_at: j.interview_at,
-        applied_at: j.applied_at,
-        notes: j.notes ? String(j.notes).slice(0, 140) : null,
+  const columns = [];
+  for (const key of ['Pendiente', 'Guardada', 'PorPostular', 'Postulado', 'EnProceso', 'Entrevista', 'OfertaRecibida', 'Rechazada', 'Finalizada']) {
+    const requested = intParam(req.query[key], 1, 1, 100000);
+    const { jobs, total, page, totalPages } = await jobPage(
+      `WHERE COALESCE(is_duplicate, 0) = 0 AND status = ?
+       AND COALESCE(availability_status, 'Activa') != 'Vencida'`, [key], requested, 40, 'relevance', prefs);
+    columns.push({ key, label: JOB_STATUS_LABELS[key] || key, total, page, totalPages,
+      jobs: jobs.map(({ id, title, company, platform, compatibility_score, compatibility_class,
+        location, modality, salary_text, published_at, created_at, status, status_changed_at,
+        is_favorite, ai_status, interview_at, applied_at, notes }) => ({
+        id, title, company, platform, compatibility_score, compatibility_class, location, modality,
+        salary_text, published_at, created_at, status, status_changed_at: status_changed_at || created_at,
+        is_favorite, ai_status, interview_at, applied_at, notes: notes?.slice(0, 140) || null,
       })),
-  }));
+    });
+  }
   const discardedRow = await db.get(
     "SELECT COUNT(*) AS n FROM job_offers WHERE status = 'Descartado' AND COALESCE(is_duplicate, 0) = 0"
   );

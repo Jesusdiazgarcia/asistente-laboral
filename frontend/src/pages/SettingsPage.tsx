@@ -31,7 +31,7 @@ export function SettingsPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
-  const [notifPerm, setNotifPerm] = useState<string>(() => (typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'));
+  const [notifPerm] = useState<string>(() => (typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'));
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -88,20 +88,6 @@ export function SettingsPage() {
     toast('El aprendizaje de preferencias se reinició.', 'success');
     await load(true);
   });
-
-  const requestBrowserNotifications = async () => {
-    if (typeof Notification === 'undefined') {
-      toast('Este navegador no admite notificaciones de escritorio.', 'info');
-      return;
-    }
-    try {
-      const perm = await Notification.requestPermission();
-      setNotifPerm(perm);
-      toast(perm === 'granted' ? 'Notificaciones del navegador activadas para alertas de prioridad alta.' : 'No se concedió permiso para notificaciones del navegador.', perm === 'granted' ? 'success' : 'info');
-    } catch {
-      toast('No se pudo solicitar el permiso de notificaciones.', 'error');
-    }
-  };
 
   if (loading && !settings) {
     return (
@@ -336,11 +322,6 @@ export function SettingsPage() {
             <button type="button" className="btn-secondary px-3 py-1.5 text-xs" onClick={handleGenerateNotifications} disabled={busy === 'notif'}>
               <Icon name="bell" className="h-3.5 w-3.5" />{busy === 'notif' ? 'Generando…' : 'Revisar novedades y notificar'}
             </button>
-            {notifPerm !== 'granted' && notifPerm !== 'denied' && notifPerm !== 'unsupported' && (
-              <button type="button" className="btn-primary px-3 py-1.5 text-xs" onClick={requestBrowserNotifications}>
-                <Icon name="bell" className="h-3.5 w-3.5" />Activar avisos del navegador
-              </button>
-            )}
           </div>
           <p className="mt-2 text-[11px] text-muted">
             Avisos del navegador: {notifPerm === 'granted' ? 'activados (solo alertas de prioridad alta)' : notifPerm === 'denied' ? 'bloqueados en este navegador' : notifPerm === 'unsupported' ? 'no disponibles en este navegador' : 'desactivados (opcional)'}. Las notificaciones siempre quedan en la campana de la cabecera.

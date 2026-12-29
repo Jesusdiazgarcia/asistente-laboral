@@ -28,6 +28,7 @@ export interface BreakdownEntry {
 }
 
 export interface CompatibilityDetails {
+  review?: { warnings: string[]; checks: string[]; conflict: boolean };
   score: number;
   classification: string;
   color: 'green' | 'lime' | 'yellow' | 'orange' | 'red';
@@ -92,6 +93,8 @@ export interface Job {
   reviewed_at?: string | null;
   region?: string | null;
   commune?: string | null;
+  opportunity?: { priority: number; fresh: number; pay: number; caution: number };
+  previousPosting?: { id: number; published_at: string };
   preference_adjustment: number;
   preference_reasons: string[];
 }
@@ -248,7 +251,7 @@ export interface BotInfo {
   stopRequested: boolean;
   status: {
     platform: string;
-    status: 'idle' | 'running' | 'done' | 'error';
+    status: 'idle' | 'running' | 'done' | 'stopped' | 'error';
     keyword: string | null;
     jobs_found: number;
     last_error: string | null;
@@ -309,6 +312,10 @@ export interface StatsResponse {
     };
     topTechnologies: ChartPoint[];
     topMissingSkills: ChartPoint[];
+    employers: ChartPoint[];
+    portalResults: { platform: string; total: number; applied: number; interviews: number }[];
+    salaryReferences: { role: string; count: number; median: number }[];
+    peak: ChartPoint | null;
     byStatus: ChartPoint[];
   };
 }
@@ -335,7 +342,7 @@ export interface KanbanCard {
 }
 
 export interface KanbanResponse {
-  columns: Array<{ key: string; label: string; jobs: KanbanCard[] }>;
+  columns: Array<{ key: string; label: string; total: number; page: number; totalPages: number; jobs: KanbanCard[] }>;
   discarded: number;
 }
 

@@ -77,16 +77,16 @@ export async function backfillJobFields(): Promise<number> {
 export async function recalculateCompatibility(options: { forceAll?: boolean; limit?: number } = {}): Promise<number> {
   const db = getDb();
   const ctx = await buildCandidateContext();
-  const limit = options.limit ?? 2000;
+  const limit = options.limit ?? -1;
   const rows: JobRecord[] = options.forceAll
     ? await db.all('SELECT * FROM job_offers ORDER BY created_at DESC LIMIT ?', [limit])
     : await db.all(
         `SELECT * FROM job_offers
          WHERE compatibility_profile_hash IS NULL OR compatibility_profile_hash != ?
-            OR compatibility_cv_hash IS NULL OR compatibility_score IS NULL
+            OR compatibility_cv_hash IS NOT ? OR compatibility_score IS NULL
             OR compatibility_details IS NULL
          ORDER BY created_at DESC LIMIT ?`,
-        [ctx.profileHash, limit]
+        [ctx.profileHash, ctx.cvHash, limit]
       );
   if (!rows.length) return 0;
 

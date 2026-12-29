@@ -27,28 +27,10 @@ export function splitUserList(value: unknown): string[] {
     .slice(0, 120);
 }
 
-/** Infiere años de experiencia a partir de rangos de fechas en el CV. */
+// Las fechas de estudios o empleos simultáneos no acreditan antigüedad.
 export function inferYearsFromCv(cvText: string): number | null {
-  if (!cvText) return null;
-  const nowYear = new Date().getFullYear();
-  const re = /\b(19[89]\d|20[0-2]\d)\s*(?:-|–|—|a|hasta)\s*((?:19|20)\d{2}|actual(?:idad)?|presente|hoy)\b/gi;
-  let minStart: number | null = null;
-  let maxEnd: number | null = null;
-  let matches = 0;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(cvText)) !== null) {
-    const start = parseInt(m[1], 10);
-    const endRaw = m[2].toLowerCase();
-    const end = /actual|presente|hoy/.test(endRaw) ? nowYear : parseInt(endRaw, 10);
-    if (start >= 1980 && start <= nowYear + 1 && end >= start && end <= nowYear + 1) {
-      minStart = minStart === null ? start : Math.min(minStart, start);
-      maxEnd = maxEnd === null ? end : Math.max(maxEnd, end);
-      matches++;
-    }
-  }
-  if (matches === 0 || minStart === null || maxEnd === null) return null;
-  const years = maxEnd - minStart;
-  return years >= 0 && years <= 50 ? years : null;
+  const match = normalizeText(cvText).match(/\b(\d{1,2}) anos? de experiencia\b/);
+  return match && Number(match[1]) <= 50 ? Number(match[1]) : null;
 }
 
 /** Extrae preferencias positivas y negativas desde texto libre del perfil. */
@@ -70,28 +52,23 @@ export function parsePreferences(text: string): { positive: Set<string>; negativ
   return { positive, negative };
 }
 
-function matchesTech(tech: string, skillsTextNorm: string, skillTokens: Set<string>): boolean {
-  const norm = normalizeText(tech);
-  if (!norm) return false;
-  if (skillsTextNorm.includes(norm)) return true;
-  const tokens = norm.split(' ').filter((t) => t.length >= 2);
-  return tokens.length > 0 && tokens.every((t) => skillTokens.has(t));
-}
-
-/** Indica si el candidato posee (según perfil/CV) una tecnología o habilidad. */
+// Los términos de búsqueda expresan intereses, no conocimientos.
 export function candidateHasSkill(tech: string, ctx: CandidateContext): boolean {
-  const normSkills = normalizeText(ctx.profile.skills || '') + ' ' + normalizeText(ctx.profile.keywords || '') + ' ' + normalizeText(ctx.cvText || '');
-  return matchesTech(tech, normSkills, ctx.skillTokens);
+  const term = normalizeText(tech);
+  return !!term && ctx.skills.some(skill =>
+    (' ' + normalizeText(skill) + ' ').includes(' ' + term + ' ')
+  );
 }
 
 /** Hash del perfil que afecta la compatibilidad (cambia si cambian datos relevantes). */
 export function computeProfileHash(profile: UserProfile, cvHash: string | null): string {
   const relevant = {
+    evidenceVersion: 3,
     keywords: profile.keywords || '',
     aiInstructions: profile.aiInstructions || '',
     preferences: profile.preferences || '',
     skills: profile.skills || '',
-    yearsExperience: profile.yearsExperience || '',
+    yearsExperience: profile.yearsExperience ?? '',
     education: profile.education || '',
     region: profile.region || '',
     commune: profile.commune || '',
@@ -113,10 +90,13 @@ export async function buildCandidateContext(profileInput?: UserProfile): Promise
 
   const skillsList = splitUserList(profile.skills);
   const keywordList = splitUserList(profile.keywords);
-  const cvTechs = cvText ? extractTechnologies(cvText) : [];
-  const allSkills = Array.from(new Set([...skillsList, ...cvTechs, ...keywordList])).slice(0, 150);
+  const evidence = (cvText || '').split(/[\n;]+/).filter(line =>
+    !/\b(sin experiencia en|no manejo|no domino|quiero aprender|me interesa aprender|busco trabajo en)\b/.test(normalizeText(line))
+  ).join('\n');
+  const cvTechs = extractTechnologies(evidence);
+  const allSkills = Array.from(new Set([...skillsList, ...cvTechs])).slice(0, 150);
 
-  const skillsText = [profile.skills || '', profile.keywords || '', cvTechs.join(' '), cvText || ''].join(' ');
+  const skillsText = [profile.skills || '', cvTechs.join(' ')].join(' ');
   const skillTokens = new Set(tokenize(skillsText));
 
   const candidateTokens = new Set<string>([

@@ -1,17 +1,12 @@
+import { portalLink } from './portalLinks';
 import { saveJobOffersBatch } from './jobStorage';
-import { safeGoto, sleep, shouldKeepSearching } from './scraperUtils';
+import { PortalResponseError, safeGoto, sleep, shouldKeepSearching } from './scraperUtils';
 import { getRandomDelay, checkForCaptcha } from './botHelpers';
 import { runBot, type ScrapeAction } from './botRunner';
 import { enrichJobsConcurrently } from './botFetch';
 import { logApplicationEvent } from '../db';
 import { truncate } from '../utils/text';
 import type { JobOfferPayload } from '../types';
-
-/** Extrae el identificador numérico de la URL de una oferta de Computrabajo. */
-function sourceIdFromUrl(url: string): string | null {
-  const m = url.match(/(?:-|_)(\d{6,})(?:\.html?)?(?:[/?#]|$)/);
-  return m ? m[1] : null;
-}
 
 /** Lógica específica de extracción para Computrabajo (DOM + detalle JSON-LD). */
 const scrapeComputrabajo: ScrapeAction = async ({ page, keyword, db, searchStartTime, aiInstructions, stats, maxPages, shouldStop }) => {
@@ -32,6 +27,7 @@ const scrapeComputrabajo: ScrapeAction = async ({ page, keyword, db, searchStart
     try {
       await safeGoto(page, url);
       if (await checkForCaptcha(page)) {
+        stats.blocked = 'El portal solicita una verificación. Búsqueda detenida.';
         stats.errors++;
         console.log('[Computrabajo] ⚠️ CAPTCHA/bloqueo detectado. Se omite esta palabra clave sin insistir.');
         await logApplicationEvent(keyword, 'Computrabajo', 'Aviso', 'CAPTCHA detectado; búsqueda omitida');
@@ -48,7 +44,7 @@ const scrapeComputrabajo: ScrapeAction = async ({ page, keyword, db, searchStart
 
       const rawJobs = await page.$$eval('.box_offer', (nodes) => nodes.map((n) => {
         const root = n as HTMLElement;
-        const link = n.querySelector('a.js-o-link, h2 a, a[href*="oferta-de-trabajo"], a[href*="/trabajo/"], a');
+        const link = n.querySelector('a[href*="/ofertas-de-trabajo/oferta-de-trabajo-"]');
         const titleNode = n.querySelector('h2 a, h2, .title_offer, a');
         const companyNode = n.querySelector('.fs16.fc_base, .empresa, .fc_base, [class*="company"]');
         const summaryNode = n.querySelector('p, .text_snipet');
@@ -80,7 +76,7 @@ const scrapeComputrabajo: ScrapeAction = async ({ page, keyword, db, searchStart
       }));
 
       const baseJobs: JobOfferPayload[] = rawJobs
-        .filter((job) => !!job.url && job.url.includes('computrabajo'))
+        .filter((job) => portalLink(job.url)?.platform === 'Computrabajo' && job.title !== 'Sin título')
         .map((job) => ({
           title: job.title,
           company: job.company,
@@ -89,7 +85,7 @@ const scrapeComputrabajo: ScrapeAction = async ({ page, keyword, db, searchStart
           location: job.location || 'Sin especificar',
           // La tarjeta puede incluir sueldo/modalidad/fecha además del resumen
           summary: truncate([job.summary, job.cardText].filter(Boolean).join('\n'), 1500),
-          source_job_id: sourceIdFromUrl(job.url as string),
+          source_job_id: portalLink(job.url)?.id ?? null,
         }));
 
       console.log(`[Computrabajo] "${keyword}" pág ${pageNum} → ${baseJobs.length} ofertas.`);
@@ -120,6 +116,7 @@ const scrapeComputrabajo: ScrapeAction = async ({ page, keyword, db, searchStart
         hasMorePages = false;
       }
     } catch (err: any) {
+      if (err instanceof PortalResponseError) stats.blocked = err.message;
       stats.errors++;
       console.error(`[Computrabajo] Error en página ${pageNum}:`, err?.message || err);
       await logApplicationEvent(keyword, 'Computrabajo', 'Error', err?.message || 'Error de página');

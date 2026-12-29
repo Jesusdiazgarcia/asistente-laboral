@@ -1,5 +1,6 @@
+import { portalLink } from './portalLinks';
 import { saveJobOffersBatch } from './jobStorage';
-import { safeGoto, sleep } from './scraperUtils';
+import { PortalResponseError, safeGoto, sleep } from './scraperUtils';
 import { getRandomDelay, checkForCaptcha } from './botHelpers';
 import { runBot, type ScrapeAction } from './botRunner';
 import { logApplicationEvent } from '../db';
@@ -18,6 +19,7 @@ const scrapeIndeed: ScrapeAction = async ({ page, keyword, db, searchStartTime, 
     try {
       await safeGoto(page, url);
       if (await checkForCaptcha(page)) {
+        stats.blocked = 'El portal solicita una verificación. Búsqueda detenida.';
         stats.errors++;
         console.log('[Indeed] ⚠️ CAPTCHA/bloqueo detectado. Se omite esta palabra clave sin insistir.');
         await logApplicationEvent(keyword, 'Indeed', 'Aviso', 'CAPTCHA detectado; búsqueda omitida');
@@ -42,7 +44,10 @@ const scrapeIndeed: ScrapeAction = async ({ page, keyword, db, searchStartTime, 
         const salaryNode = n.querySelector('[data-testid="attribute_snippet_testid"], .salary-snippet-container, .metadata.salary-snippet-container');
         const dateNode = n.querySelector('[data-testid="myJobsStateDate"], .date, span.date');
         const attrNodes = Array.from(n.querySelectorAll('[data-testid="attribute_snippet_testid"]')).map((el) => (el as HTMLElement).innerText.trim());
-        const href = linkNode ? (linkNode as HTMLAnchorElement).href : null;
+        const key = linkNode?.getAttribute('data-jk') || n.querySelector('[data-jk]')?.getAttribute('data-jk');
+        const href = key && /^[a-f0-9]{16}$/i.test(key)
+          ? 'https://cl.indeed.com/viewjob?jk=' + key
+          : linkNode ? (linkNode as HTMLAnchorElement).href : null;
         return {
           title: titleNode ? ((titleNode as HTMLElement).innerText || '').trim() : 'Sin título',
           url: href,
@@ -56,24 +61,20 @@ const scrapeIndeed: ScrapeAction = async ({ page, keyword, db, searchStartTime, 
       }));
 
       const jobs: JobOfferPayload[] = rawJobs
-        .filter((job) => job.url && job.title && job.title !== 'Sin título')
+        .filter((job) => portalLink(job.url)?.platform === 'Indeed' && job.title && job.title !== 'Sin título')
         .map((job) => {
-          let sourceId: string | null = null;
-          try {
-            const parsed = new URL(job.url as string);
-            sourceId = parsed.searchParams.get('jk') || parsed.searchParams.get('vjk') || parsed.searchParams.get('currentJobId');
-          } catch { /* url inválida */ }
+          const link = portalLink(job.url)!;
           const extraText = [job.salaryText, job.dateText, ...job.attributes].filter(Boolean).join(' · ');
           return {
             title: job.title,
             company: job.company,
-            url: job.url as string,
+            url: link.url,
             platform: 'Indeed',
             location: job.location || 'Sin especificar',
             summary: [job.summary, extraText].filter(Boolean).join('\n'),
             salary_text: job.salaryText || null,
             published_at: null,
-            source_job_id: sourceId,
+            source_job_id: link.id,
           };
         });
 
@@ -89,6 +90,7 @@ const scrapeIndeed: ScrapeAction = async ({ page, keyword, db, searchStartTime, 
       if (jobs.length < 10 || shouldStop()) break;
       await sleep(getRandomDelay(1500, 3000));
     } catch (err: any) {
+      if (err instanceof PortalResponseError) stats.blocked = err.message;
       stats.errors++;
       console.error(`[Indeed] Error en página ${pageNum}:`, err?.message || err);
       await logApplicationEvent(keyword, 'Indeed', 'Error', err?.message || 'Error de página');
