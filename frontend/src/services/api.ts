@@ -1,106 +1,279 @@
 import axios from 'axios';
-import type { Profile, JobsResponse, AIAnswersResponse, HealthResponse, OfferQuestionsResponse } from '../types';
+import type {
+  ActivityResponse,
+  AIStatsResponse,
+  AnswersResponse,
+  ApplicationPack,
+  BotInfo,
+  BotLogsResponse,
+  HealthResponse,
+  HistoryAnswer,
+  JobDetailResponse,
+  JobsResponse,
+  KanbanResponse,
+  OfferQuestionsResponse,
+  PreferencesResponse,
+  Profile,
+  ProfileStatusResponse,
+  SavedFilter,
+  SettingsResponse,
+  StatsResponse,
+  TailoredCvResponse,
+} from '../types';
 
-const API_URL = 'http://localhost:3000/api';
+/** URL base de la API (configurable con VITE_API_URL). */
+export const API_BASE: string = ((import.meta.env.VITE_API_URL as string | undefined) || 'http://localhost:3000/api').replace(/\/$/, '');
+/** Origen del backend (sin /api), usado para descargas de PDF. */
+export const API_ORIGIN: string = API_BASE.replace(/\/api$/, '');
+/** URL del stream SSE de actividad en tiempo real. */
+export const EVENTS_URL = `${API_BASE}/events`;
 
-/**
- * Obtiene el estado de salud del backend y si la IA está configurada.
- * @returns {Promise<HealthResponse>}
- */
-export const getHealth = async (): Promise<HealthResponse> => {
-  const res = await axios.get(`${API_URL}/health`);
+const http = axios.create({ baseURL: API_BASE, timeout: 30000 });
+
+/** Extrae un mensaje de error legible desde una respuesta Axios o Error. */
+export function getErrorText(err: unknown, fallback = 'Ocurrió un error inesperado.'): string {
+  const anyErr = err as any;
+  const serverMsg = anyErr?.response?.data?.error;
+  if (typeof serverMsg === 'string' && serverMsg.trim()) return serverMsg;
+  if (anyErr?.code === 'ECONNABORTED') return 'La solicitud tardó demasiado. Inténtalo nuevamente.';
+  if (anyErr?.message === 'Network Error' || anyErr?.code === 'ERR_NETWORK') return 'No se pudo conectar con el backend. Verifica que esté en ejecución.';
+  if (typeof anyErr?.message === 'string' && anyErr.message.trim()) return anyErr.message;
+  return fallback;
+}
+
+function buildParams(params: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === '') continue;
+    if (Array.isArray(value)) {
+      if (value.length) out[key] = value.join(',');
+    } else if (typeof value === 'boolean') {
+      if (value) out[key] = '1';
+    } else {
+      out[key] = String(value);
+    }
+  }
+  return out;
+}
+
+// --- Sistema / salud ---
+export async function getHealth(): Promise<HealthResponse> {
+  const res = await http.get('/health');
   return res.data;
-};
+}
 
-/**
- * Obtiene el perfil actual del usuario.
- * @returns {Promise<Profile>} Perfil del usuario.
- */
-export const getProfile = async (): Promise<Profile> => {
-  const res = await axios.get(`${API_URL}/profile`);
+// --- Perfil ---
+export async function getProfile(): Promise<Profile> {
+  const res = await http.get('/profile');
   return res.data;
-};
+}
 
-/**
- * Guarda o actualiza el perfil del usuario.
- * @param {Profile} profile Datos del perfil.
- * @returns {Promise<void>}
- */
-export const updateProfile = async (profile: Profile): Promise<void> => {
-  await axios.post(`${API_URL}/profile`, profile);
-};
+export async function updateProfile(profile: Profile): Promise<{ status: string; profileChanged: boolean }> {
+  const res = await http.post('/profile', profile);
+  return res.data;
+}
 
-/**
- * Sube el archivo PDF del Currículum Vitae.
- * @param {File} file Archivo del CV.
- * @returns {Promise<{cvPath: string}>} La ruta donde se guardó el CV.
- */
-export const uploadCV = async (file: File): Promise<{ cvPath: string }> => {
+export async function uploadCV(file: File): Promise<{ cvPath: string; fileName: string }> {
   const formData = new FormData();
   formData.append('cv', file);
-
-  const res = await axios.post(`${API_URL}/upload-cv`, formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
+  const res = await http.post('/upload-cv', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 60000,
   });
   return res.data;
-};
+}
 
-/**
- * Obtiene las ofertas de empleo paginadas.
- * @param {number} page Número de página (por defecto 1).
- * @param {number} limit Cantidad de elementos por página (por defecto 20).
- * @returns {Promise<JobsResponse>} Lista de trabajos paginada.
- */
-export const getJobs = async (page = 1, limit = 20): Promise<JobsResponse> => {
-  const res = await axios.get(`${API_URL}/jobs?page=${page}&limit=${limit}`);
+export async function getProfileStatus(): Promise<ProfileStatusResponse> {
+  const res = await http.get('/profile/status');
   return res.data;
-};
+}
 
-/**
- * Actualiza el estado de una oferta (e.g. Postulado, Descartado).
- * @param {number} id ID del trabajo.
- * @param {string} status Nuevo estado del trabajo.
- * @returns {Promise<void>}
- */
-export const updateJobStatus = async (id: number, status: string): Promise<void> => {
-  await axios.put(`${API_URL}/jobs/${id}`, { status });
-};
-
-/**
- * Genera las preguntas típicas de postulación para una oferta concreta.
- * @param {object} job Datos de la oferta (título, empresa, resumen, ubicación).
- * @returns {Promise<{ questions: string }>} Lista numerada de preguntas.
- */
-export const getOfferQuestions = async (job: {
-  title?: string;
-  company?: string;
-  summary?: string;
-  location?: string;
-}): Promise<OfferQuestionsResponse> => {
-  const res = await axios.post(`${API_URL}/ai/offer-questions`, job);
+// --- Ofertas ---
+export async function getJobs(params: Record<string, unknown> = {}): Promise<JobsResponse> {
+  const res = await http.get('/jobs', { params: buildParams(params) });
   return res.data;
-};
+}
 
-/**
- * Inicia el scraper para una plataforma específica.
- * @param {string} platform Nombre de la plataforma (e.g., computrabajo, indeed).
- * @returns {Promise<void>}
- */
-export const startBot = async (platform: string): Promise<void> => {
-  await axios.post(`${API_URL}/bot/${platform}`);
-};
+export async function getJob(id: number): Promise<JobDetailResponse> {
+  const res = await http.get(`/jobs/${id}`);
+  return res.data;
+}
 
-/**
- * Genera respuestas personalizadas a las preguntas de una postulación usando IA.
- * @param {object} params Preguntas, contexto opcional y perfil del usuario.
- * @returns {Promise<{ answers: ApplicationAnswer[] }>} Respuestas generadas.
- */
-export const generateApplicationAnswers = async (params: {
+export async function patchJob(id: number, data: Record<string, unknown>): Promise<{ status: string; job: JobDetailResponse['job'] }> {
+  const res = await http.patch(`/jobs/${id}`, data);
+  return res.data;
+}
+
+export async function restoreJob(id: number): Promise<void> {
+  await http.post(`/jobs/${id}/restore`);
+}
+
+export async function getKanban(): Promise<KanbanResponse> {
+  const res = await http.get('/kanban');
+  return res.data;
+}
+
+// --- Filtros guardados ---
+export async function getSavedFilters(): Promise<{ filters: SavedFilter[] }> {
+  const res = await http.get('/filters/saved');
+  return res.data;
+}
+
+export async function saveFilter(name: string, query: Record<string, unknown>): Promise<{ id: number }> {
+  const res = await http.post('/filters/saved', { name, query });
+  return res.data;
+}
+
+export async function deleteSavedFilter(id: number): Promise<void> {
+  await http.delete(`/filters/saved/${id}`);
+}
+
+// --- Bots ---
+export async function getBots(): Promise<{ bots: BotInfo[] }> {
+  const res = await http.get('/bots');
+  return res.data;
+}
+
+export async function getBotLogs(limit = 40): Promise<BotLogsResponse> {
+  const res = await http.get('/bots/logs', { params: { limit } });
+  return res.data;
+}
+
+export async function startBot(platform: string): Promise<{ status: string; platform: string; message?: string }> {
+  const res = await http.post(`/bot/${platform}`);
+  return res.data;
+}
+
+export async function startAllBots(): Promise<{ results: Array<{ platform: string; started: boolean; message: string }> }> {
+  const res = await http.post('/bots/start-all');
+  return res.data;
+}
+
+export async function stopAllBots(): Promise<{ stopped: string[] }> {
+  const res = await http.post('/bots/stop-all');
+  return res.data;
+}
+
+export async function stopBot(platform: string): Promise<{ status: string }> {
+  const res = await http.post(`/bots/${platform}/stop`);
+  return res.data;
+}
+
+export async function pauseBot(platform: string, paused: boolean): Promise<void> {
+  await http.post(`/bots/${platform}/pause`, { paused });
+}
+
+export async function updateBotConfig(platform: string, config: Record<string, unknown>): Promise<{ config: BotInfo['config'] }> {
+  const res = await http.put(`/bots/${platform}/config`, config);
+  return res.data;
+}
+
+// --- Asistente / IA ---
+export async function getOfferQuestions(job: { title?: string; company?: string; summary?: string; location?: string }): Promise<OfferQuestionsResponse> {
+  const res = await http.post('/ai/offer-questions', job, { timeout: 60000 });
+  return res.data;
+}
+
+export async function generateAnswers(params: {
   questions: string;
   jobContext?: string;
   extraInstructions?: string;
-  profile: Profile;
-}): Promise<AIAnswersResponse> => {
-  const res = await axios.post(`${API_URL}/ai/answers`, params);
+  profile?: Profile;
+  jobId?: number;
+  tone?: string;
+  maxChars?: number | null;
+  force?: boolean;
+}): Promise<AnswersResponse> {
+  const res = await http.post('/ai/answers', params, { timeout: 120000 });
   return res.data;
-};
+}
+
+export async function generateApplicationPack(
+  jobId: number,
+  params: { tone?: string; maxChars?: number | null; topics?: string[]; extraInstructions?: string } = {}
+): Promise<ApplicationPack> {
+  const res = await http.post(`/jobs/${jobId}/assistant`, params, { timeout: 120000 });
+  return res.data;
+}
+
+export async function getAssistantHistory(jobId: number): Promise<{ answers: HistoryAnswer[] }> {
+  const res = await http.get(`/jobs/${jobId}/assistant/history`);
+  return res.data;
+}
+
+export async function generateTailoredCv(jobId: number): Promise<TailoredCvResponse> {
+  const res = await http.post(`/jobs/${jobId}/cv`, {}, { timeout: 120000 });
+  return res.data;
+}
+
+export async function getAiStats(): Promise<AIStatsResponse> {
+  const res = await http.get('/ai/stats');
+  return res.data;
+}
+
+export async function retryPendingAi(limit = 5): Promise<{ processed: number; succeeded: number; failed: number }> {
+  const res = await http.post('/ai/retry-pending', { limit }, { timeout: 120000 });
+  return res.data;
+}
+
+// --- Preferencias ---
+export async function getPreferences(): Promise<PreferencesResponse> {
+  const res = await http.get('/preferences');
+  return res.data;
+}
+
+export async function resetPreferences(): Promise<void> {
+  await http.post('/preferences/reset');
+}
+
+// --- Notificaciones ---
+export async function getNotifications(params: { unread?: boolean; limit?: number } = {}): Promise<{ notifications: import('../types').NotificationItem[]; unread: number }> {
+  const res = await http.get('/notifications', { params: params.unread ? { unread: 1, limit: params.limit || 50 } : { limit: params.limit || 50 } });
+  return res.data;
+}
+
+export async function getUnreadCount(): Promise<{ unread: number }> {
+  const res = await http.get('/notifications/unread-count');
+  return res.data;
+}
+
+export async function markNotificationRead(id: number): Promise<{ unread: number }> {
+  const res = await http.post(`/notifications/${id}/read`);
+  return res.data;
+}
+
+export async function markAllNotificationsRead(): Promise<{ unread: number; updated: number }> {
+  const res = await http.post('/notifications/read-all');
+  return res.data;
+}
+
+export async function generateNotifications(): Promise<{ created: number }> {
+  const res = await http.post('/notifications/generate');
+  return res.data;
+}
+
+// --- Estadísticas / actividad / configuración ---
+export async function getStats(range: string): Promise<StatsResponse> {
+  const res = await http.get('/stats', { params: { range } });
+  return res.data;
+}
+
+export async function getActivity(): Promise<ActivityResponse> {
+  const res = await http.get('/activity');
+  return res.data;
+}
+
+export async function getSettings(): Promise<SettingsResponse> {
+  const res = await http.get('/settings');
+  return res.data;
+}
+
+export async function createBackup(): Promise<{ fileName: string }> {
+  const res = await http.post('/backup');
+  return res.data;
+}
+
+export async function checkExpiry(limit = 25, force = false): Promise<{ checked: number; active: number; possiblyExpired: number; expired: number; unverifiable: number }> {
+  const res = await http.post('/jobs/check-expiry', { limit, force }, { timeout: 180000 });
+  return res.data;
+}

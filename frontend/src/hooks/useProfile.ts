@@ -1,85 +1,73 @@
-import { useState, useEffect } from 'react';
-import type { Profile } from '../types';
+import { useCallback, useEffect, useState } from 'react';
+import type { Profile, ProfileStatusResponse } from '../types';
 import * as api from '../services/api';
+import { useAppEvents } from '../context/EventsContext';
 
-/**
- * Hook para manejar la lógica de estado del Perfil de usuario.
- * @returns Funciones y estado para el Perfil.
- */
+const KNOWN_KEYS: Array<keyof Profile> = [
+  'firstName', 'lastName', 'email', 'phone', 'cvPath', 'expectedSalary', 'keywords', 'aiInstructions',
+  'skills', 'yearsExperience', 'education', 'region', 'commune', 'location', 'preferredModality',
+  'preferences', 'availability',
+];
+
+function normalizeProfile(raw: Record<string, unknown>): Profile {
+  const out: Profile = {};
+  for (const key of KNOWN_KEYS) {
+    const v = raw?.[key as string];
+    out[key] = v === null || v === undefined ? '' : String(v);
+  }
+  return out;
+}
+
+/** Perfil del usuario, estado del CV analizado y acciones de guardado/subida. */
 export function useProfile() {
-  const [profile, setProfile] = useState<Profile>({
-    firstName: '',
-    lastName: '',
-    email: '',
-    phone: '',
-    cvPath: '',
-    expectedSalary: '',
-    keywords: '',
-    aiInstructions: ''
-  });
-  const [status, setStatus] = useState<string>('');
-  const [uploading, setUploading] = useState<boolean>(false);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [status, setStatus] = useState<ProfileStatusResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetchProfile();
+  const loadStatus = useCallback(async () => {
+    try {
+      setStatus(await api.getProfileStatus());
+    } catch {
+      // El estado del CV no es crítico para editar el perfil
+    }
   }, []);
 
-  /**
-   * Carga el perfil del usuario desde la API.
-   */
-  const fetchProfile = async () => {
+  const refresh = useCallback(async () => {
+    setError(null);
     try {
-      const data = await api.getProfile();
-      if (Object.keys(data).length > 0) {
-        setProfile(data);
-      }
+      const [p] = await Promise.all([api.getProfile(), loadStatus()]);
+      setProfile(normalizeProfile(p as unknown as Record<string, unknown>));
     } catch (err) {
-      console.error('Error fetching profile:', err);
-    }
-  };
-
-  /**
-   * Guarda los cambios del perfil.
-   */
-  const saveProfile = async () => {
-    try {
-      setStatus('Guardando...');
-      await api.updateProfile(profile);
-      setStatus('Perfil guardado correctamente.');
-      setTimeout(() => setStatus(''), 3000);
-    } catch (err) {
-      console.error('Error saving profile:', err);
-      setStatus('Error al guardar.');
-    }
-  };
-
-  /**
-   * Maneja la subida del CV del usuario.
-   * @param {React.ChangeEvent<HTMLInputElement>} e Evento de cambio del input de archivo.
-   */
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (!e.target.files || e.target.files.length === 0) return;
-    const file = e.target.files[0];
-    
-    setUploading(true);
-    try {
-      const { cvPath } = await api.uploadCV(file);
-      setProfile((prev) => ({ ...prev, cvPath }));
-      setStatus('CV subido correctamente. Recuerda guardar el perfil.');
-    } catch (err) {
-      console.error('Error uploading CV:', err);
-      setStatus('Error al subir CV.');
+      setError(api.getErrorText(err, 'No se pudo cargar el perfil.'));
     } finally {
-      setUploading(false);
+      setLoading(false);
     }
-  };
+  }, [loadStatus]);
 
-  return {
-    profile,
-    setProfile,
-    status,
-    uploading,
-    saveProfile,
-    handleFileUpload
-  };
+  useEffect(() => { refresh(); }, [refresh]);
+
+  useAppEvents((event) => {
+    if (event.type === 'profile') loadStatus();
+  });
+
+  const save = useCallback(async (next: Profile): Promise<{ profileChanged: boolean }> => {
+    const res = await api.updateProfile(next);
+    setProfile(normalizeProfile(next as unknown as Record<string, unknown>));
+    await loadStatus();
+    return { profileChanged: !!res.profileChanged };
+  }, [loadStatus]);
+
+  const uploadCv = useCallback(async (file: File): Promise<{ fileName: string }> => {
+    const uploaded = await api.uploadCV(file);
+    // Persistir la ruta del CV junto con el perfil actual (el backend fusiona campos)
+    const base = profile || {};
+    const next: Profile = { ...base, cvPath: uploaded.cvPath };
+    await api.updateProfile(next);
+    setProfile(normalizeProfile(next as unknown as Record<string, unknown>));
+    await loadStatus();
+    return { fileName: uploaded.fileName };
+  }, [profile, loadStatus]);
+
+  return { profile, status, loading, error, refresh, save, uploadCv, setProfile };
 }
