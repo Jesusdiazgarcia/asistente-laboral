@@ -1,7 +1,6 @@
 import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
-import { PDFParse } from 'pdf-parse';
 import {
   getGeminiModels,
   recordGeminiCall,
@@ -18,6 +17,9 @@ import {
   aiNotConfiguredMessage,
   generateTextWithOpenAI,
 } from './provider';
+import { getCvTextCached } from '../cvService';
+
+type AIPurpose = 'filter' | 'assistant' | 'questions' | 'compatibility';
 // Re-export por compatibilidad (index.ts lo importa desde aquí)
 export { isGeminiConfigured };
 dotenv.config();
@@ -120,37 +122,12 @@ export async function extractCvText(cvPath?: string): Promise<string | null> {
     }
     return null;
   }
-
-  for (const candidate of cvPathCandidates(cvPath)) {
-    try {
-      const stat = await fs.promises.stat(candidate);
-      if (!stat.isFile() || stat.size <= 0 || stat.size > 30 * 1024 * 1024) {
-        continue;
-      }
-      const data = await fs.promises.readFile(candidate);
-      const parser = new PDFParse({ data });
-      try {
-        const result = await parser.getText();
-        const text = (result?.text || '').trim();
-        if (text) {
-          // Límite conservador para no exceder los límites de tokens del proveedor
-          return text.slice(0, 15000);
-        }
-      } finally {
-        // Liberar recursos (documento/worker de pdfjs) para no acumular memoria en el servidor
-        try {
-          await parser.destroy();
-        } catch {
-          // Si el parser ya se liberó, no es crítico
-        }
-      }
-    } catch {
-      // PDF corrupto o ruta inexistente: probar la siguiente candidata
-    }
+  // Usa el servicio con caché por hash: el PDF solo se analiza cuando cambia
+  const { text } = await getCvTextCached(cvPath);
+  if (!text) {
+    console.warn('[CV] No se pudo extraer el texto del PDF. Las respuestas se basarán solo en el perfil.');
   }
-
-  console.warn('[CV] No se pudo extraer el texto del PDF. Las respuestas se basarán solo en el perfil.');
-  return null;
+  return text;
 }
 
 /**
@@ -223,7 +200,7 @@ function isDailyQuotaError(err: any): boolean {
 export async function generateContentWithFallback(
   ai: any,
   contents: any,
-  opts: { purpose?: 'filter' | 'assistant' | 'questions' } = {}
+  opts: { purpose?: AIPurpose } = {}
 ): Promise<any> {
   const { purpose } = opts;
   const models = getGeminiModels();
@@ -361,7 +338,7 @@ export async function generateContentWithFallback(
  */
 export async function generateText(
   prompt: string,
-  opts: { purpose?: 'filter' | 'assistant' | 'questions'; maxTokens?: number } = {}
+  opts: { purpose?: AIPurpose; maxTokens?: number } = {}
 ): Promise<string> {
   if (getActiveProvider() === 'openai') {
     return generateTextWithOpenAI(prompt, { maxTokens: opts.maxTokens });
@@ -483,8 +460,8 @@ REGLAS:
 2. Usa SIEMPRE datos concretos del CURRÍCULUM (empresas/marcas, cargos, años o rangos aproximados, educación, habilidades). ${cvInstruction}
 3. NUNCA inicies una respuesta negando, disculpándote o excusándote (prohibido empezar con "No tengo experiencia directa en...", "Aunque no...", "Lamentablemente..."). Empieza SIEMPRE por lo más cercano y relevante que el candidato SÍ tiene y solo después matiza la diferencia. Tono de vendedor seguro hablando de sí mismo.
    EJEMPLO (sigue este patrón): para la pregunta "Comente su experiencia en ventas", en vez de escribir "No tengo experiencia directa en ventas de tecnología...", escribe: "Mi experiencia en ventas y atención al cliente se desarrolló en retail: fui Vendedor de Tienda en liquidos.cl (2026), con manejo de caja, cuadratura y atención directa a público, y apoyé ventas en Ripley durante Cyberday. Aunque no he vendido específicamente dispositivos móviles, esas habilidades se transfieren directamente al cargo."
-4. PROHIBIDO frases genéricas, evasivas o autocompasivas: "no tengo los detalles", "no está especificada", "estoy abierto a discutir", "flexible a conversar", "mi habilidad me ha permitido desarrollar una carrera sólida". Si falta un dato, usa lo que SÍ tienes; si es imprescindible, estima un valor realista y coherente con el perfil (el usuario revisa antes de usar la respuesta).
-5. En preguntas de expectativa de renta, propón un rango salarial realista de mercado para el cargo (ej. renta base más comisiones/bonos), coherente con el nivel del candidato y el contexto de la oferta; NUNCA respondas "no especificada".
+4. PROHIBIDO frases genéricas, evasivas o autocompasivas: "no tengo los detalles", "estoy abierto a discutir", "flexible a conversar", "mi habilidad me ha permitido desarrollar una carrera sólida". Usa SIEMPRE lo que SÍ existe en el perfil o CV.
+5. NUNCA inventes experiencia, estudios, certificaciones, conocimientos técnicos, disponibilidad ni pretensiones salariales. Si un dato imprescindible no existe en el perfil/CV, escribe exactamente "Información insuficiente: completa <dato> en tu perfil" y continúa con las demás preguntas. En renta, usa solo la expectativa del perfil si existe; si no existe, indica que falta el dato sin inventar cifras.
 6. Adapta cada respuesta al contexto de la oferta cuando esté disponible (ej. "¿Por qué quieres trabajar con nosotros?").
 7. Sé concreto y breve (2 a 4 frases por respuesta, salvo que la pregunta pida más) y mantén el orden y la numeración de las preguntas entregadas.
 

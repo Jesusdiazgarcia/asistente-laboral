@@ -1,17 +1,17 @@
 {
   "name": "backend",
   "version": "1.0.0",
-  "main": "index.js",
+  "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "nodemon --watch src --exec ts-node src/index.ts",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "npm run build && node --test tests/integration.test.mjs"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "description": "",
+  "description": "Asistente Laboral: backend local para recolectar, evaluar y gestionar ofertas de empleo en Chile.",
   "dependencies": {
     "@google/genai": "^2.10.0",
     "cors": "^2.8.6",
@@ -20,6 +20,7 @@
     "multer": "^2.2.0",
     "node-cron": "^4.6.0",
     "pdf-parse": "^2.4.5",
+    "pdfkit": "^0.21.0",
     "playwright": "^1.61.1",
     "playwright-extra": "^4.3.6",
     "puppeteer-extra-plugin-stealth": "^2.11.2",
@@ -32,6 +33,7 @@
     "@types/multer": "^2.2.0",
     "@types/node": "^26.1.0",
     "@types/node-cron": "^3.0.11",
+    "@types/pdfkit": "^0.17.7",
     "nodemon": "^3.1.14",
     "ts-node": "^10.9.2",
     "typescript": "^6.0.3"
