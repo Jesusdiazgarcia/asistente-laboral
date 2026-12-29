@@ -1,13 +1,8 @@
 import { getDb } from '../db';
 
-/**
- * Tipo que representa los estados posibles de un bot.
- */
+/** Estados posibles de un bot. */
 export type BotState = 'idle' | 'running' | 'done' | 'error';
 
-/**
- * Tipo que representa la fila de estado de un bot en la base de datos.
- */
 export interface BotStatusRow {
   platform: string;
   status: BotState;
@@ -19,12 +14,7 @@ export interface BotStatusRow {
   updated_at: string;
 }
 
-/**
- * Actualiza (o inserta si no existe) el estado de un bot en la base de datos.
- *
- * @param {string} platform Nombre de la plataforma (ej. 'Indeed', 'Computrabajo').
- * @param {Partial<BotStatusRow>} data Campos a actualizar.
- */
+/** Actualiza (o inserta) el estado de un bot en la base de datos. */
 export async function updateBotStatus(platform: string, data: Partial<BotStatusRow>): Promise<void> {
   try {
     const db = getDb();
@@ -53,20 +43,11 @@ export async function updateBotStatus(platform: string, data: Partial<BotStatusR
   }
 }
 
-/**
- * Obtiene el estado actual de todos los bots.
- * Detecta corridas 'running' atascadas (sin heartbeat en más de 40 minutos)
- * y las marca como 'error' directamente en la base de datos (autocuración),
- * para que el monitor no las muestre como activas para siempre.
- *
- * @returns {Promise<BotStatusRow[]>} Lista de estados de bots.
- */
+/** Obtiene el estado actual de todos los bots, autocorrigiendo corridas atascadas. */
 export async function getAllBotStatuses(): Promise<BotStatusRow[]> {
   try {
     const db = getDb();
-
-    // Autocuración: si un bot lleva más de 40 min 'running' sin heartbeat,
-    // se considera atascado y se marca como error (una corrida nueva lo sobrescribirá).
+    // Autocuración: 'running' sin heartbeat por más de 40 minutos se marca como error
     await db.run(`
       UPDATE bot_status
       SET status = 'error',
@@ -74,7 +55,6 @@ export async function getAllBotStatuses(): Promise<BotStatusRow[]> {
           finished_at = COALESCE(finished_at, datetime('now'))
       WHERE status = 'running' AND updated_at < datetime('now', '-40 minutes')
     `);
-
     return await db.all<BotStatusRow[]>('SELECT * FROM bot_status ORDER BY updated_at DESC');
   } catch (err) {
     console.error('[BotStatus] No se pudo obtener el estado de los bots:', err);

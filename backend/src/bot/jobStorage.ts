@@ -1,249 +1,433 @@
-/**
- * Tipo que representa la estructura de los datos de una oferta de empleo
- * al momento de intentar guardarla en la base de datos.
- */
-type JobOfferPayload = {
-  title: string;
-  company: string;
-  url: string;
-  platform: string;
-  location?: string;
-  summary?: string;
-  aiInstructions?: string;
-};
+import type {
+  AIStatus,
+  CandidateContext,
+  CompatibilityDetails,
+  JobOfferPayload,
+  JobRecord,
+} from '../types';
+import { analyzeCompatibilityLocal } from '../compatibility';
+import { buildCandidateContext } from '../candidate';
+import { findBestDuplicate } from '../dedupe';
+import { emitEvent } from '../events';
+import {
+  buildSearchText,
+  nowIso,
+  safeJsonParse,
+  truncate,
+} from '../utils/text';
+import { parseJobDetails, jobTechnologies, parseModality } from './jobParser';
+import { applyJobAIOutcome, evaluateJobsBatch } from './aiFilter';
 
-import { evaluateJobOffer, evaluateJobOffersBatch } from './aiFilter';
-
-/**
- * Divide un arreglo en lotes de tamaño fijo.
- * Evita superar el límite de variables por consulta de SQLite (por defecto 999).
- *
- * @param {T[]} arr Arreglo a dividir.
- * @param {number} size Tamaño máximo por lote.
- * @returns {T[][]} Arreglo de lotes.
- */
+/** Divide un arreglo en lotes (evita superar el límite de variables de SQLite). */
 function chunkArray<T>(arr: T[], size: number): T[][] {
   const chunks: T[][] = [];
-  for (let i = 0; i < arr.length; i += size) {
-    chunks.push(arr.slice(i, i + size));
-  }
+  for (let i = 0; i < arr.length; i += size) chunks.push(arr.slice(i, i + size));
   return chunks;
 }
 
 /**
- * Limpia y normaliza una URL de oferta de trabajo.
- * Elimina todos los parámetros de búsqueda excepto los identificadores clave (ej. 'jk' de Indeed) y anclas (#).
- * Esto garantiza que no hayan duplicados de la misma oferta con distintos parámetros.
- * 
- * @param {string} url La URL original.
- * @returns {string} La URL normalizada.
+ * Normaliza una URL de oferta: elimina parámetros de seguimiento (utm_*, ref, etc.),
+ * anclas y barras finales, conservando solo identificadores de la vacante.
  */
 export function normalizeJobUrl(url: string): string {
   const trimmedUrl = url?.trim() || '';
-
-  if (!trimmedUrl) {
-    return '';
-  }
-
+  if (!trimmedUrl) return '';
   try {
     const parsed = new URL(trimmedUrl);
-    parsed.hash = ''; // Eliminar anclas (#)
-
-    // Solo conservar parámetros que sean identificadores únicos de ofertas
-    const allowedParams = ['jk', 'id']; // jk = Indeed
-    
-    // Obtener todos los parámetros actuales
+    parsed.hash = '';
+    const allowedParams = ['jk', 'id', 'currentJobId', 'vjk', 'offerId', 'idOferta', 'jobId', 'vacancyId'];
     const currentParams = Array.from(parsed.searchParams.keys());
-    
-    // Eliminar cualquier parámetro que no esté en la lista permitida
     for (const param of currentParams) {
-      if (!allowedParams.includes(param)) {
-        parsed.searchParams.delete(param);
-      }
+      if (!allowedParams.includes(param)) parsed.searchParams.delete(param);
     }
+    // Parámetros conservados en orden estable
+    const kept = allowedParams
+      .map((name) => [name, parsed.searchParams.get(name)] as const)
+      .filter(([, value]) => value !== null);
+    parsed.search = '';
+    for (const [name, value] of kept) parsed.searchParams.set(name, value as string);
 
-    let pathname = parsed.pathname.replace(/\/+$/, '');
-    if (!pathname) {
-      pathname = '/';
-    }
-
-    parsed.pathname = pathname;
-    return parsed.toString().replace(/\/$/, '') || parsed.origin;
+    let pathname = parsed.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+    parsed.pathname = pathname || '/';
+    const result = parsed.toString();
+    return (result.endsWith('/') && parsed.pathname !== '/' ? result.slice(0, -1) : result) || parsed.origin;
   } catch {
     return trimmedUrl.replace(/\/+$/, '');
   }
 }
 
-/**
- * Guarda una oferta de empleo en la base de datos si no existe previamente.
- * Evita duplicados exactos por URL y duplicados lógicos (mismo título y empresa en los últimos 7 días).
- * 
- * @param {any} db Instancia de la base de datos.
- * @param {JobOfferPayload} job Datos de la oferta a guardar.
- * @returns {Promise<boolean>} Retorna `true` si la oferta fue insertada con éxito, `false` si era duplicada o inválida.
- */
-export async function saveJobOffer(db: any, job: JobOfferPayload): Promise<boolean> {
-  const normalizedUrl = normalizeJobUrl(job.url);
-
-  if (!normalizedUrl) {
-    return false;
+function toTextOrNull(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') return truncate(value, 2000);
+  if (Array.isArray(value)) {
+    const clean = value.map((v) => truncate(String(v), 300)).filter(Boolean).slice(0, 20);
+    return clean.length ? JSON.stringify(clean) : null;
   }
+  return null;
+}
 
-  // 1. Verificación estricta por URL
-  const existingRows = await db.all('SELECT url FROM job_offers WHERE url IS NOT NULL');
-  const alreadyExistsUrl = existingRows.some((row: any) => normalizeJobUrl(row.url) === normalizedUrl);
-
-  if (alreadyExistsUrl) {
-    console.log(`[JobStorage] Enlace duplicado omitido (por URL): ${normalizedUrl}`);
-    return false;
-  }
-
-  // 2. Verificación lógica: Mismo Título y Empresa en los últimos 7 días
-  const recentDuplicate = await db.get(`
-    SELECT id FROM job_offers 
-    WHERE title = ? 
-      AND company = ? 
-      AND platform = ?
-      AND created_at >= datetime('now', '-7 days')
-    LIMIT 1
-  `, [job.title, job.company, job.platform]);
-
-  if (recentDuplicate) {
-    console.log(`[JobStorage] Oferta duplicada omitida (por Título+Empresa): "${job.title}" en "${job.company}"`);
-    return false;
-  }
-
-  // Evaluación con IA
-  let finalStatus = 'Pendiente';
-  let discardedAt = null;
-  if (job.aiInstructions) {
-    const isApproved = await evaluateJobOffer(job.title, job.company, job.summary || '', job.aiInstructions);
-    if (!isApproved) {
-      finalStatus = 'Descartado';
-      discardedAt = new Date().toISOString();
-      console.log(`[IA Filter] Oferta descartada por IA: "${job.title}"`);
-    }
-  }
-
-  // Si pasa ambos filtros, realiza la inserción
+/** Inserta una oferta nueva o duplicada y devuelve el id (o null si se ignoró). */
+async function insertRow(db: any, columns: Record<string, any>): Promise<number | null> {
+  const keys = Object.keys(columns);
+  const placeholders = keys.map(() => '?').join(', ');
   const result = await db.run(
-    'INSERT OR IGNORE INTO job_offers (title, company, url, platform, location, summary, status, discarded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    [job.title, job.company, normalizedUrl, job.platform, job.location || 'Sin especificar', job.summary || '', finalStatus, discardedAt]
+    `INSERT OR IGNORE INTO job_offers (${keys.join(', ')}) VALUES (${placeholders})`,
+    keys.map((k) => columns[k])
   );
+  if ((result?.changes ?? 0) <= 0) return null;
+  return Number(result.lastID);
+}
 
-  return (result?.changes ?? 0) > 0;
+interface SaveStats {
+  saved: number;
+  duplicates: number;
+  discarded: number;
+  total: number;
+  newJobIds: number[];
 }
 
 /**
- * Guarda múltiples ofertas de empleo en lote, filtrando duplicados primero
- * y luego evaluándolas todas juntas con la IA para ahorrar llamadas API.
- * 
- * @param {any} db Instancia de SQLite.
- * @param {JobOfferPayload[]} jobs Array de ofertas a procesar.
- * @param {string} aiInstructions Instrucciones de filtrado IA.
+ * Guarda un lote de ofertas:
+ * 1. Normaliza URLs y descarta duplicados exactos.
+ * 2. Detecta duplicados entre portales (agrupa sin borrar registros ni enlaces).
+ * 3. Analiza campos de la oferta (sueldo, modalidad, fecha, tecnologías, requisitos...).
+ * 4. Calcula compatibilidad local y evalúa con IA (si hay instrucciones y proveedor).
+ * 5. Aplica estados IA independientes; si la IA falla, conserva la oferta y programa reintento.
  */
-export async function saveJobOffersBatch(db: any, jobs: JobOfferPayload[], aiInstructions: string): Promise<void> {
-  if (!jobs || jobs.length === 0) return;
+export async function saveJobOffersBatch(
+  db: any,
+  jobs: JobOfferPayload[],
+  aiInstructions: string,
+  options: { ctx?: CandidateContext } = {}
+): Promise<SaveStats> {
+  const stats: SaveStats = { saved: 0, duplicates: 0, discarded: 0, total: jobs?.length || 0, newJobIds: [] };
+  if (!jobs || jobs.length === 0) return stats;
 
-  const validJobs: JobOfferPayload[] = [];
-  
-  // 1. Filtrar URLs vacías o inválidas
+  // 1. Normalizar URLs y deduplicar dentro del mismo lote
+  const byUrl = new Map<string, JobOfferPayload>();
   for (const job of jobs) {
-    job.url = normalizeJobUrl(job.url);
-    if (job.url) {
-      validJobs.push(job);
-    }
-  }
-
-  if (validJobs.length === 0) return;
-
-  // 1b. Deduplicar dentro del mismo lote: una misma URL puede repetirse dentro
-  //     de una corrida (solapamiento de paginación). Sin esto, cada copia
-  //     pasaría el chequeo contra la DB, gastaría una llamada IA de más y el
-  //     INSERT OR IGNORE descartaría silenciosamente la segunda.
-  const seenInBatch = new Set<string>();
-  const batchUnique = validJobs.filter((job) => {
-    if (seenInBatch.has(job.url)) return false;
-    seenInBatch.add(job.url);
-    return true;
-  });
-
-  // 2. Duplicados por URL: consulta directa con WHERE url IN (...) en lotes.
-  //    Antes se cargaba TODA la tabla (SELECT url FROM job_offers) y se
-  //    re-normalizaba cada URL en JS en cada corrida — O(n) creciente que hacía
-  //    los bots lentos. Como 'url' tiene índice UNIQUE y se guarda ya normalizada,
-  //    basta consultar solo las URLs candidatas. El INSERT OR IGNORE final cubre
-  //    cualquier hueco que pudiera quedar.
-  const existingUrls = new Set<string>();
-  for (const chunk of chunkArray(batchUnique, 200)) {
-    const placeholders = chunk.map(() => '?').join(',');
-    const rows = await db.all(
-      `SELECT url FROM job_offers WHERE url IN (${placeholders})`,
-      chunk.map((j) => j.url)
-    );
-    for (const row of rows) {
-      existingUrls.add(row.url);
-    }
-  }
-
-  const nonDuplicateUrlJobs = batchUnique.filter(job => !existingUrls.has(job.url));
-
-  // 3. Verificación lógica (Mismo Título y Empresa en últimos 7 días) en UNA
-  //    consulta por lote, en vez de una consulta por oferta (la otra gran fuente
-  //    de lentitud en corridas con muchas ofertas).
-  const duplicateKeys = new Set<string>();
-  for (const chunk of chunkArray(nonDuplicateUrlJobs, 200)) {
-    const conditions = chunk.map(() => '(title = ? AND company = ? AND platform = ?)').join(' OR ');
-    const params: any[] = [];
-    for (const job of chunk) {
-      params.push(job.title, job.company, job.platform);
-    }
-    const rows = await db.all(
-      `SELECT title, company, platform FROM job_offers
-       WHERE created_at >= datetime('now', '-7 days') AND (${conditions})`,
-      params
-    );
-    for (const row of rows) {
-      duplicateKeys.add(JSON.stringify([row.title, row.company, row.platform]));
-    }
-  }
-
-  const finalJobsToEvaluate: JobOfferPayload[] = [];
-  for (const job of nonDuplicateUrlJobs) {
-    if (duplicateKeys.has(JSON.stringify([job.title, job.company, job.platform]))) {
-      console.log(`[JobStorage] Oferta duplicada omitida (lógica): "${job.title}" en "${job.company}"`);
+    if (!job || !job.title || !job.url) continue;
+    const normalizedUrl = normalizeJobUrl(job.url);
+    if (!normalizedUrl) continue;
+    const cleanJob: JobOfferPayload = { ...job, title: truncate(String(job.title), 300), url: normalizedUrl };
+    if (!byUrl.has(normalizedUrl)) {
+      byUrl.set(normalizedUrl, cleanJob);
     } else {
-      finalJobsToEvaluate.push(job);
+      // Mismo URL en el lote: conservar la descripción más completa
+      const prev = byUrl.get(normalizedUrl)!;
+      if ((cleanJob.summary || '').length > (prev.summary || '').length) {
+        byUrl.set(normalizedUrl, { ...prev, ...cleanJob, summary: cleanJob.summary });
+      }
     }
   }
+  const batchUnique = Array.from(byUrl.values());
+  if (batchUnique.length === 0) return stats;
 
-  if (finalJobsToEvaluate.length === 0) return;
+  // 2. Duplicados exactos por URL ya guardados
+  const existingUrls = new Set<string>();
+  for (const chunk of chunkArray(batchUnique, 150)) {
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = await db.all(`SELECT url FROM job_offers WHERE url IN (${placeholders})`, chunk.map((j) => j.url));
+    for (const row of rows) existingUrls.add(normalizeJobUrl(row.url));
+  }
+  const candidates = batchUnique.filter((job) => !existingUrls.has(job.url));
+  if (candidates.length === 0) return stats;
 
-  console.log(`[JobStorage] Evaluando ${finalJobsToEvaluate.length} ofertas nuevas con la IA...`);
+  const ctx = options.ctx || (await buildCandidateContext());
+  const instructions = (aiInstructions ?? ctx.profile.aiInstructions ?? '').trim();
+  const now = nowIso();
 
-  // 4. Evaluar con IA en lote
-  const iaResults = await evaluateJobOffersBatch(finalJobsToEvaluate, aiInstructions);
+  const newlyInserted: JobRecord[] = [];
 
-  // 5. Inserción Masiva
-  for (let i = 0; i < finalJobsToEvaluate.length; i++) {
-    const job = finalJobsToEvaluate[i];
-    const isApproved = iaResults[i];
-    
-    const finalStatus = isApproved ? 'Pendiente' : 'Descartado';
-    const discardedAt = isApproved ? null : new Date().toISOString();
+  for (const payload of candidates) {
+    const parsed = parseJobDetails(payload);
+    const location = truncate(payload.location || 'Sin especificar', 200) || 'Sin especificar';
+    const company = truncate(payload.company || 'Empresa Oculta', 200) || 'Empresa Oculta';
+    const searchNorm = buildSearchText(payload.title, company, location, parsed.summary);
+    const benefits = toTextOrNull(payload.benefits);
 
-    if (!isApproved) {
-      console.log(`[IA Filter] Descartada: "${job.title}"`);
-    }
+    // 3. Duplicado lógico entre portales
+    const duplicate = await findBestDuplicate(db, {
+      title: payload.title,
+      company,
+      summary: parsed.summary,
+      location,
+      modality: parsed.modality || parseModality(parsed.summary),
+      published_at: parsed.published_at,
+      platform: payload.platform,
+      source_job_id: payload.source_job_id || null,
+    });
 
-    try {
+    if (duplicate) {
+      const canonical = duplicate.canonical;
+      const inheritedStatus = canonical.status || 'Pendiente';
+      const copyDetails = canonical.compatibility_details || null;
+      const dupId = await insertRow(db, {
+        title: payload.title,
+        company,
+        url: payload.url,
+        platform: payload.platform,
+        location,
+        summary: parsed.summary,
+        status: inheritedStatus,
+        discarded_at: inheritedStatus === 'Descartado' ? (canonical.discarded_at || now) : null,
+        salary_min: parsed.salary_min,
+        salary_max: parsed.salary_max,
+        salary_text: parsed.salary_text,
+        modality: parsed.modality,
+        contract_type: parsed.contract_type,
+        workday: parsed.workday,
+        experience_text: parsed.experience_text,
+        experience_years: parsed.experience_years,
+        education: parsed.education,
+        published_at: parsed.published_at,
+        expires_at: payload.expires_at || null,
+        technologies: parsed.technologies.length ? JSON.stringify(parsed.technologies) : null,
+        benefits,
+        requirements_must: parsed.requirements_must.length ? JSON.stringify(parsed.requirements_must) : null,
+        requirements_nice: parsed.requirements_nice.length ? JSON.stringify(parsed.requirements_nice) : null,
+        source_job_id: payload.source_job_id || null,
+        compatibility_score: canonical.compatibility_score ?? null,
+        compatibility_class: canonical.compatibility_class ?? null,
+        compatibility_details: copyDetails,
+        compatibility_updated_at: canonical.compatibility_updated_at || null,
+        compatibility_profile_hash: canonical.compatibility_profile_hash || null,
+        compatibility_cv_hash: canonical.compatibility_cv_hash || null,
+        ai_status: canonical.ai_status || 'Evaluada localmente',
+        ai_error: null,
+        ai_attempts: 0,
+        is_favorite: 0,
+        status_changed_at: canonical.status_changed_at || now,
+        availability_status: 'No verificable',
+        duplicate_group_id: canonical.duplicate_group_id || canonical.id,
+        canonical_job_id: canonical.id,
+        is_duplicate: 1,
+        search_norm: searchNorm,
+        region: parsed.region,
+        commune: parsed.commune,
+        raw_extra: payload.raw_extra ? JSON.stringify(payload.raw_extra).slice(0, 4000) : null,
+      });
+      if (dupId === null) continue;
+
+      stats.duplicates++;
       await db.run(
-        'INSERT OR IGNORE INTO job_offers (title, company, url, platform, location, summary, status, discarded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        [job.title, job.company, job.url, job.platform, job.location || 'Sin especificar', job.summary || '', finalStatus, discardedAt]
+        'INSERT OR IGNORE INTO job_duplicates (canonical_job_id, duplicate_job_id, confidence, reasons, created_at) VALUES (?, ?, ?, ?, ?)',
+        [canonical.id, dupId, duplicate.confidence, JSON.stringify(duplicate.reasons), now]
       );
-    } catch (err: any) {
-      console.error(`Error insertando oferta ${job.title}:`, err.message);
+      // Conservar la descripción más completa y los datos que falten en la oferta canónica
+      await mergeIntoCanonical(db, canonical, {
+        summary: parsed.summary,
+        salary_min: parsed.salary_min,
+        salary_max: parsed.salary_max,
+        salary_text: parsed.salary_text,
+        modality: parsed.modality,
+        contract_type: parsed.contract_type,
+        workday: parsed.workday,
+        experience_text: parsed.experience_text,
+        experience_years: parsed.experience_years,
+        education: parsed.education,
+        published_at: parsed.published_at,
+        expires_at: payload.expires_at || null,
+        technologies: parsed.technologies,
+        benefits,
+        requirements_must: parsed.requirements_must,
+        requirements_nice: parsed.requirements_nice,
+        location,
+        region: parsed.region,
+        commune: parsed.commune,
+      }, ctx);
+      continue;
     }
+
+    // 4. Oferta nueva: análisis local + inserción previa (así nunca se pierde si falla la IA)
+    const jobForAnalysis: Partial<JobRecord> = {
+      title: payload.title,
+      company,
+      summary: parsed.summary,
+      location,
+      modality: parsed.modality,
+      salary_min: parsed.salary_min,
+      salary_max: parsed.salary_max,
+      salary_text: parsed.salary_text,
+      technologies: parsed.technologies.length ? JSON.stringify(parsed.technologies) : null,
+      requirements_must: parsed.requirements_must.length ? JSON.stringify(parsed.requirements_must) : null,
+      requirements_nice: parsed.requirements_nice.length ? JSON.stringify(parsed.requirements_nice) : null,
+      experience_text: parsed.experience_text,
+      experience_years: parsed.experience_years,
+      education: parsed.education,
+      published_at: parsed.published_at,
+      platform: payload.platform,
+    };
+    const localDetails: CompatibilityDetails = analyzeCompatibilityLocal(jobForAnalysis, ctx);
+    const initialAiStatus: AIStatus = instructions ? 'Pendiente de análisis' : 'Evaluada localmente';
+
+    const newId = await insertRow(db, {
+      title: payload.title,
+      company,
+      url: payload.url,
+      platform: payload.platform,
+      location,
+      summary: parsed.summary,
+      status: 'Pendiente',
+      salary_min: parsed.salary_min,
+      salary_max: parsed.salary_max,
+      salary_text: parsed.salary_text,
+      modality: parsed.modality,
+      contract_type: parsed.contract_type,
+      workday: parsed.workday,
+      experience_text: parsed.experience_text,
+      experience_years: parsed.experience_years,
+      education: parsed.education,
+      published_at: parsed.published_at,
+      expires_at: payload.expires_at || null,
+      technologies: parsed.technologies.length ? JSON.stringify(parsed.technologies) : null,
+      benefits,
+      requirements_must: parsed.requirements_must.length ? JSON.stringify(parsed.requirements_must) : null,
+      requirements_nice: parsed.requirements_nice.length ? JSON.stringify(parsed.requirements_nice) : null,
+      source_job_id: payload.source_job_id || null,
+      compatibility_score: localDetails.score,
+      compatibility_class: localDetails.classification,
+      compatibility_details: JSON.stringify(localDetails),
+      compatibility_updated_at: now,
+      compatibility_profile_hash: ctx.profileHash,
+      compatibility_cv_hash: ctx.cvHash,
+      ai_status: initialAiStatus,
+      ai_attempts: 0,
+      is_favorite: 0,
+      status_changed_at: now,
+      availability_status: 'No verificable',
+      duplicate_group_id: null,
+      canonical_job_id: null,
+      is_duplicate: 0,
+      search_norm: searchNorm,
+      region: parsed.region,
+      commune: parsed.commune,
+      raw_extra: payload.raw_extra ? JSON.stringify(payload.raw_extra).slice(0, 4000) : null,
+    });
+    if (newId === null) continue;
+
+    stats.saved++;
+    stats.newJobIds.push(newId);
+    newlyInserted.push({
+      id: newId,
+      title: payload.title,
+      company,
+      url: payload.url,
+      platform: payload.platform,
+      location,
+      status: 'Pendiente',
+      summary: parsed.summary,
+      modality: parsed.modality,
+      salary_min: parsed.salary_min,
+      salary_max: parsed.salary_max,
+      salary_text: parsed.salary_text,
+      technologies: parsed.technologies.length ? JSON.stringify(parsed.technologies) : null,
+      requirements_must: parsed.requirements_must.length ? JSON.stringify(parsed.requirements_must) : null,
+      requirements_nice: parsed.requirements_nice.length ? JSON.stringify(parsed.requirements_nice) : null,
+      experience_text: parsed.experience_text,
+      experience_years: parsed.experience_years,
+      education: parsed.education,
+      published_at: parsed.published_at,
+      is_duplicate: 0,
+      ai_status: initialAiStatus,
+      ai_attempts: 0,
+      ai_last_attempt_at: null,
+      discarded_at: null,
+      status_changed_at: now,
+      compatibility_profile_hash: ctx.profileHash,
+      compatibility_cv_hash: ctx.cvHash,
+      compatibility_score: localDetails.score,
+    } as JobRecord);
   }
+
+  // 5. Evaluar con IA (o evaluación local) las ofertas nuevas y aplicar estados independientes
+  if (newlyInserted.length > 0) {
+    const outcomes = await evaluateJobsBatch(newlyInserted, instructions, ctx);
+    for (let i = 0; i < newlyInserted.length; i++) {
+      await applyJobAIOutcome(db, newlyInserted[i], outcomes[i]);
+      if (outcomes[i].status === 'Descartada' && outcomes[i].approved === false) stats.discarded++;
+    }
+    emitEvent('jobs', { action: 'added', count: newlyInserted.length });
+  }
+  if (stats.duplicates > 0) emitEvent('jobs', { action: 'duplicates', count: stats.duplicates });
+  return stats;
 }
 
+/** Actualiza la oferta canónica con la mejor descripción y los datos faltantes de un duplicado. */
+async function mergeIntoCanonical(db: any, canonical: JobRecord, incoming: Record<string, any>, ctx: CandidateContext): Promise<void> {
+  const updates: Record<string, any> = {};
+  const incomingSummary = typeof incoming.summary === 'string' ? incoming.summary : '';
+  const currentSummary = canonical.summary || '';
+  if (incomingSummary.length > currentSummary.length + 40) {
+    updates.summary = incomingSummary;
+  }
+  const fillIfEmpty: Array<[string, any]> = [
+    ['salary_min', incoming.salary_min], ['salary_max', incoming.salary_max], ['salary_text', incoming.salary_text],
+    ['modality', incoming.modality], ['contract_type', incoming.contract_type], ['workday', incoming.workday],
+    ['experience_text', incoming.experience_text], ['experience_years', incoming.experience_years],
+    ['education', incoming.education], ['published_at', incoming.published_at], ['expires_at', incoming.expires_at],
+    ['benefits', incoming.benefits], ['region', incoming.region], ['commune', incoming.commune],
+  ];
+  for (const [key, value] of fillIfEmpty) {
+    if (value !== null && value !== undefined && (canonical[key] === null || canonical[key] === undefined || canonical[key] === '')) {
+      updates[key] = value;
+    }
+  }
+  // Unión de tecnologías y requisitos
+  const mergeJsonList = (field: string, next: unknown) => {
+    const current = safeJsonParse<string[]>(canonical[field], []);
+    const add = Array.isArray(next) ? next : [];
+    const merged = Array.from(new Set([...(Array.isArray(current) ? current : []), ...add]));
+    if (merged.length > (current?.length || 0)) updates[field] = JSON.stringify(merged);
+  };
+  mergeJsonList('technologies', incoming.technologies);
+  mergeJsonList('requirements_must', incoming.requirements_must);
+  mergeJsonList('requirements_nice', incoming.requirements_nice);
+
+  const mergedSummary = updates.summary ?? currentSummary;
+  const fieldsChanged = Object.keys(updates).length > 0;
+  if (!fieldsChanged) return;
+
+  if (updates.summary || updates.location || updates.modality || updates.salary_min || updates.region) {
+    const merged: Partial<JobRecord> = {
+      ...canonical,
+      ...updates,
+      summary: mergedSummary,
+      technologies: updates.technologies ?? canonical.technologies,
+      requirements_must: updates.requirements_must ?? canonical.requirements_must,
+      requirements_nice: updates.requirements_nice ?? canonical.requirements_nice,
+      salary_min: updates.salary_min ?? canonical.salary_min,
+      salary_max: updates.salary_max ?? canonical.salary_max,
+      modality: updates.modality ?? canonical.modality,
+    };
+    const details = analyzeCompatibilityLocal(merged, ctx);
+    updates.compatibility_score = details.score;
+    updates.compatibility_class = details.classification;
+    updates.compatibility_details = JSON.stringify(details);
+    updates.compatibility_updated_at = nowIso();
+    updates.compatibility_profile_hash = ctx.profileHash;
+    updates.compatibility_cv_hash = ctx.cvHash;
+  }
+  updates.search_norm = buildSearchText(
+    updates.title ?? canonical.title,
+    canonical.company,
+    updates.location ?? canonical.location,
+    mergedSummary
+  );
+  const keys = Object.keys(updates);
+  await db.run(
+    `UPDATE job_offers SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`,
+    [...keys.map((k) => updates[k]), canonical.id]
+  );
+}
+
+/** Guarda una sola oferta (compatibilidad con llamadas antiguas). */
+export async function saveJobOffer(db: any, job: JobOfferPayload): Promise<boolean> {
+  const stats = await saveJobOffersBatch(db, [job], job.aiInstructions || '');
+  return stats.saved > 0 || stats.duplicates > 0;
+}
+
+/** Ayuda de diagnóstico: tecnologías detectadas en un texto de oferta. */
+export function detectTechnologies(title: string, summary: string): string[] {
+  return jobTechnologies({ technologies: JSON.stringify([]), title, summary });
+}

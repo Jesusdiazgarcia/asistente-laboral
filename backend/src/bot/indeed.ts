@@ -1,105 +1,103 @@
 import { saveJobOffersBatch } from './jobStorage';
-import { safeGoto, sleep, shouldKeepSearching, waitForResults } from './scraperUtils';
+import { safeGoto, sleep } from './scraperUtils';
 import { getRandomDelay, checkForCaptcha } from './botHelpers';
-import { runBot, ScrapeAction } from './botRunner';
+import { runBot, type ScrapeAction } from './botRunner';
+import { logApplicationEvent } from '../db';
+import type { JobOfferPayload } from '../types';
 
-/**
- * Lógica específica de extracción para Indeed.
- */
-const scrapeIndeed: ScrapeAction = async ({ page, context, keyword, db, searchStartTime, aiInstructions }) => {
-  let apiResponseData: any[] = [];
-  
-  // Interceptación Stealth de Red para GraphQL o APIs internas de Indeed
-  page.on('response', async response => {
-    const url = response.url();
-    if (url.includes('/graphql') || url.includes('/api/')) {
-      try {
-        const json = await response.json();
-        // Extracción heurística de arreglos de ofertas en el JSON
-        const rawString = JSON.stringify(json);
-        if (rawString.includes('jobkey') && rawString.includes('company')) {
-           apiResponseData.push(json);
-        }
-      } catch (e) {
-        // Ignorar request sin JSON o abortados
+/** Lógica específica de extracción para Indeed (paginación con el parámetro start). */
+const scrapeIndeed: ScrapeAction = async ({ page, keyword, db, searchStartTime, aiInstructions, stats, maxPages, shouldStop }) => {
+  if (!page) return;
+
+  for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+    if (shouldStop()) break;
+    const start = (pageNum - 1) * 10;
+    const url = `https://cl.indeed.com/jobs?q=${encodeURIComponent(keyword)}${start > 0 ? `&start=${start}` : ''}`;
+    console.log(`[Indeed] "${keyword}" — Página ${pageNum}...`);
+
+    try {
+      await safeGoto(page, url);
+      if (await checkForCaptcha(page)) {
+        stats.errors++;
+        console.log('[Indeed] ⚠️ CAPTCHA/bloqueo detectado. Se omite esta palabra clave sin insistir.');
+        await logApplicationEvent(keyword, 'Indeed', 'Aviso', 'CAPTCHA detectado; búsqueda omitida');
+        return;
       }
+
+      const foundResults = await page.waitForSelector('.job_seen_beacon, .jobsearch-ResultsList, [data-testid="slider_container"]', { timeout: 20000 })
+        .then(() => true)
+        .catch(() => false);
+      if (!foundResults) {
+        console.log(`[Indeed] "${keyword}": sin resultados en página ${pageNum}.`);
+        break;
+      }
+      await sleep(getRandomDelay(1200, 2600));
+
+      const rawJobs = await page.$$eval('.job_seen_beacon, [data-testid="slider_container"]', (nodes) => nodes.map((n) => {
+        const titleNode = n.querySelector('h2 a span, .jcs-JobTitle span, h2 a');
+        const linkNode = n.querySelector('h2 a, .jcs-JobTitle, a[data-jk]');
+        const companyNode = n.querySelector('[data-testid="company-name"], .companyName');
+        const summaryNode = n.querySelector('.job-snippet, [data-testid="jobsnippet_footer"]');
+        const locationNode = n.querySelector('[data-testid="text-location"], .companyLocation');
+        const salaryNode = n.querySelector('[data-testid="attribute_snippet_testid"], .salary-snippet-container, .metadata.salary-snippet-container');
+        const dateNode = n.querySelector('[data-testid="myJobsStateDate"], .date, span.date');
+        const attrNodes = Array.from(n.querySelectorAll('[data-testid="attribute_snippet_testid"]')).map((el) => (el as HTMLElement).innerText.trim());
+        const href = linkNode ? (linkNode as HTMLAnchorElement).href : null;
+        return {
+          title: titleNode ? ((titleNode as HTMLElement).innerText || '').trim() : 'Sin título',
+          url: href,
+          company: companyNode ? ((companyNode as HTMLElement).innerText || '').trim() : 'Empresa Oculta',
+          location: locationNode ? ((locationNode as HTMLElement).innerText || '').trim() : '',
+          summary: summaryNode ? ((summaryNode as HTMLElement).innerText || '').trim() : '',
+          salaryText: salaryNode ? ((salaryNode as HTMLElement).innerText || '').trim() : '',
+          dateText: dateNode ? ((dateNode as HTMLElement).innerText || '').trim() : '',
+          attributes: attrNodes,
+        };
+      }));
+
+      const jobs: JobOfferPayload[] = rawJobs
+        .filter((job) => job.url && job.title && job.title !== 'Sin título')
+        .map((job) => {
+          let sourceId: string | null = null;
+          try {
+            const parsed = new URL(job.url as string);
+            sourceId = parsed.searchParams.get('jk') || parsed.searchParams.get('vjk') || parsed.searchParams.get('currentJobId');
+          } catch { /* url inválida */ }
+          const extraText = [job.salaryText, job.dateText, ...job.attributes].filter(Boolean).join(' · ');
+          return {
+            title: job.title,
+            company: job.company,
+            url: job.url as string,
+            platform: 'Indeed',
+            location: job.location || 'Sin especificar',
+            summary: [job.summary, extraText].filter(Boolean).join('\n'),
+            salary_text: job.salaryText || null,
+            published_at: null,
+            source_job_id: sourceId,
+          };
+        });
+
+      console.log(`[Indeed] "${keyword}" pág ${pageNum} → ${jobs.length} ofertas.`);
+      if (jobs.length === 0) break;
+
+      const saved = await saveJobOffersBatch(db, jobs, aiInstructions);
+      stats.jobsFound += jobs.length;
+      stats.jobsNew += saved.saved;
+      stats.duplicates += saved.duplicates;
+      stats.discarded += saved.discarded;
+
+      if (jobs.length < 10 || shouldStop()) break;
+      await sleep(getRandomDelay(1500, 3000));
+    } catch (err: any) {
+      stats.errors++;
+      console.error(`[Indeed] Error en página ${pageNum}:`, err?.message || err);
+      await logApplicationEvent(keyword, 'Indeed', 'Error', err?.message || 'Error de página');
+      break;
     }
-  });
-
-  console.log(`[Indeed] Buscando: "${keyword}"...`);
-  
-  try {
-    await safeGoto(page, `https://cl.indeed.com/jobs?q=${encodeURIComponent(keyword)}`);
-
-    // Verificación de CAPTCHA
-    const hasCaptcha = await checkForCaptcha(page);
-    if (hasCaptcha) {
-      console.log(`[Indeed] ⚠️  CAPTCHA detectado. Esperando 5 minutos antes de reintentar...`);
-      await sleep(5 * 60 * 1000);
-      return; // El botRunner cerrará el contexto y pasará a la siguiente palabra
-    }
-
-    // Espera a que la lista de resultados aparezca en el DOM
-    const foundResults = await waitForResults(page, '.job_seen_beacon, .jobsearch-ResultsList', 25000);
-    if (!foundResults) {
-      console.log(`[Indeed] No se encontraron resultados para "${keyword}"`);
-    }
-
-    await sleep(getRandomDelay(2000, 4000));
-
-    // Extracción de datos (Híbrida: Red / DOM)
-    let jobs: any[] = [];
-    
-    if (apiResponseData.length > 0) {
-      console.log(`[Indeed] Extrayendo ofertas vía API Interceptada (Stealth)`);
-      // Lógica heurística para encontrar objetos que parezcan trabajos en respuestas GraphQL
-      const stringified = JSON.stringify(apiResponseData);
-      const regexTitle = /"title":"([^"]+)"/g;
-      const regexCompany = /"companyName":"([^"]+)"/g;
-      // Extraemos algunos, pero para un bot robusto, mezclar con extracción de DOM es mejor
-      // (Omitida lógica compleja JSON profunda, priorizando DOM si la API falla)
-    }
-
-    // Extracción de DOM (optimizado) como respaldo o principal
-    jobs = await page.$$eval('.job_seen_beacon', nodes => nodes.map(n => {
-      const titleNode = n.querySelector('h2 a span, .jcs-JobTitle span');
-      const linkNode = n.querySelector('h2 a, .jcs-JobTitle');
-      const companyNode = n.querySelector('[data-testid="company-name"], .companyName');
-      const summaryNode = n.querySelector('.job-snippet, [data-testid="jobsnippet_footer"]');
-      const locationNode = n.querySelector('[data-testid="text-location"], .companyLocation');
-      return {
-        title: titleNode ? (titleNode as HTMLElement).innerText.trim() : 'Sin título',
-        url: linkNode ? (linkNode as HTMLAnchorElement).href : null,
-        company: companyNode ? (companyNode as HTMLElement).innerText.trim() : 'Empresa Oculta',
-        location: locationNode ? (locationNode as HTMLElement).innerText.trim() : '',
-        summary: summaryNode ? (summaryNode as HTMLElement).innerText.trim() : ''
-      };
-    }).filter(job => job.url !== null));
-
-    console.log(`[Indeed] "${keyword}" → ${jobs.length} ofertas encontradas.`);
-
-    // Enviar ofertas recolectadas al batcher para filtrado IA masivo y guardado
-    await saveJobOffersBatch(db, jobs.map((job: any) => ({
-      title: job.title,
-      company: job.company,
-      url: job.url,
-      platform: 'Indeed',
-      location: job.location,
-      summary: job.summary,
-      aiInstructions: aiInstructions
-    })), aiInstructions || '');
-
-    if (shouldKeepSearching(searchStartTime)) {
-      await sleep(getRandomDelay(2000, 4000));
-    }
-  } catch (err: any) {
-    console.error(`Error durante búsqueda en Indeed:`, err.message);
   }
 };
 
-/**
- * Ejecuta el bot de scraping para Indeed utilizando el Runner centralizado.
- */
-export async function runIndeedBot() {
-  await runBot('Indeed', scrapeIndeed);
+/** Ejecuta el bot de scraping para Indeed. */
+export async function runIndeedBot(): Promise<void> {
+  await runBot('Indeed', scrapeIndeed, { needsBrowser: true });
 }
